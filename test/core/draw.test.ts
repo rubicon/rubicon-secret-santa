@@ -301,9 +301,10 @@ describe("draw", () => {
     const ok: DrawInput = { n: 3, excluded: [], allowMutual: true };
     expect(() => draw(ok, rng, { sampleAttempts: -1 })).toThrow(RangeError);
     expect(() => draw(ok, rng, { searchNodes: 1.5 })).toThrow(RangeError);
+    expect(() => draw(ok, rng, { exactCountMaxN: 21 })).toThrow(RangeError);
     expect(() => draw(ok, rng, { exactCountMaxN: 22 })).toThrow(RangeError);
     expect(() => draw(ok, rng, { exactCountMaxN: 31 })).toThrow(RangeError);
-    expect(draw(ok, rng, { exactCountMaxN: 21 }).kind).toBe("ok");
+    expect(draw(ok, rng, { exactCountMaxN: 20 }).kind).toBe("ok");
   });
 
   describe("uniform", () => {

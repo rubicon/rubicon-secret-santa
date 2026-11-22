@@ -32,8 +32,8 @@ export const DEFAULT_DRAW_BUDGET: Readonly<DrawBudget> = Object.freeze({
   exactCountMaxN: 20,
 });
 
-/** The 2^n BigInt table takes ~64 MB at n 21 and ~128 MB (the isolate limit) at n 22. */
-const EXACT_COUNT_HARD_MAX_N = 21;
+/** The 2^n BigInt table is ~32 MB at n 20 and doubles per step; 21 leaves too little of 128 MB. */
+const EXACT_COUNT_HARD_MAX_N = 20;
 
 const IMPOSSIBLE: DrawResult = Object.freeze({ kind: "impossible" });
 const UNDECIDED: DrawResult = Object.freeze({ kind: "undecided" });
