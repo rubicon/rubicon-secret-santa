@@ -25,6 +25,10 @@ function brokenRule(input: DrawInput, recipientOf: readonly number[]): string | 
     if (recipientOf[a] === b || recipientOf[b] === a) return `excluded pair ${a}, ${b} matched`;
   }
   if (!input.allowMutual) {
+    // Toggle off forbids two people drawing each other; this is what rules out n = 2.
+    for (let giver = 0; giver < n; giver++) {
+      if (recipientOf[recipientOf[giver]!] === giver) return `mutual pair at ${giver}`;
+    }
     let at = 0;
     let steps = 0;
     do {
@@ -36,8 +40,12 @@ function brokenRule(input: DrawInput, recipientOf: readonly number[]): string | 
   return null;
 }
 
-/** Every permutation of 0..n-1, by Heap's algorithm. */
+const permutationCache = new Map<number, number[][]>();
+
+/** Every permutation of 0..n-1, by Heap's algorithm (cached per n). */
 function allPermutations(n: number): number[][] {
+  const cached = permutationCache.get(n);
+  if (cached !== undefined) return cached;
   const out: number[][] = [];
   const a = Array.from({ length: n }, (_, i) => i);
   const c = new Array<number>(n).fill(0);
@@ -55,6 +63,7 @@ function allPermutations(n: number): number[][] {
       i += 1;
     }
   }
+  permutationCache.set(n, out);
   return out;
 }
 
@@ -124,6 +133,8 @@ describe("the chi-square oracle", () => {
 describe("draw", () => {
   it("every result obeys the rules", { timeout: 60_000 }, () => {
     let checked = 0;
+    let crossChecked = 0;
+    let impossibleSeen = 0;
     for (let seed = 1; seed <= 50; seed++) {
       for (let n = 2; n <= 30; n++) {
         for (const allowMutual of [true, false]) {
@@ -145,11 +156,20 @@ describe("draw", () => {
             if (pairCount === 0 && n >= (allowMutual ? 2 : 3)) {
               expect(result.kind).toBe("ok");
             }
+            // Small enough to enumerate: "impossible" exactly when no valid assignment exists.
+            if (n <= 8) {
+              const noneValid = validAssignmentKeys(input).length === 0;
+              expect(result.kind === "impossible", JSON.stringify(input)).toBe(noneValid);
+              crossChecked += 1;
+              if (noneValid) impossibleSeen += 1;
+            }
           }
         }
       }
     }
     expect(checked).toBeGreaterThan(8_000);
+    expect(crossChecked).toBe(50 * 7 * 2 * 3);
+    expect(impossibleSeen).toBeGreaterThan(0);
   });
 
   it("two people, toggle off, is impossible", () => {
@@ -281,7 +301,9 @@ describe("draw", () => {
     const ok: DrawInput = { n: 3, excluded: [], allowMutual: true };
     expect(() => draw(ok, rng, { sampleAttempts: -1 })).toThrow(RangeError);
     expect(() => draw(ok, rng, { searchNodes: 1.5 })).toThrow(RangeError);
+    expect(() => draw(ok, rng, { exactCountMaxN: 22 })).toThrow(RangeError);
     expect(() => draw(ok, rng, { exactCountMaxN: 31 })).toThrow(RangeError);
+    expect(draw(ok, rng, { exactCountMaxN: 21 }).kind).toBe("ok");
   });
 
   describe("uniform", () => {
