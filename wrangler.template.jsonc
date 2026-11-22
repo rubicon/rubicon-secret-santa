@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Template configuration. Copy to the git-ignored wrangler.local.jsonc and fill in
+// real values there. Nothing in this file is a real deployment value.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "secret-santa",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "workers_dev": false,
+  "preview_urls": false,
+  "observability": {
+    "logs": {
+      "enabled": true,
+      "invocation_logs": false
+    }
+  },
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": true
+  },
+  "durable_objects": {
+    "bindings": [
+      { "name": "DRAWING", "class_name": "Drawing" },
+      { "name": "ORGANIZER", "class_name": "Organizer" },
+      { "name": "REGISTRY", "class_name": "Registry" }
+    ]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["Drawing", "Organizer", "Registry"] }
+  ],
+  "send_email": [
+    { "name": "EMAIL", "allowed_sender_addresses": ["santa@mail.example.com"] }
+  ],
+  "vars": {
+    "APP_NAME": "Secret Santa",
+    "APP_ORIGIN": "https://santa.example.com",
+    "SENDER": "santa@mail.example.com",
+    "ORGANIZERS": "organizer@example.com",
+    "ADMINS": "admin@example.com",
+    "ACCESS_TEAM_DOMAIN": "example.cloudflareaccess.com",
+    "ACCESS_AUD": "test-aud"
+  }
+}
