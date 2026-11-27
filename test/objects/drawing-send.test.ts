@@ -359,6 +359,16 @@ describe("recordOutcome", () => {
     expect((await links(stub)).some((l) => l.send_id === 1)).toBe(false);
   });
 
+  it("records unknown and keeps the link, since the email may have arrived", async () => {
+    const { stub } = await drawn();
+    await setSending(stub, 1);
+    await runInDurableObject(stub, (instance: Drawing) => {
+      instance.recordOutcome(1, { state: "unknown" }, Date.now());
+    });
+    expect((await sends(stub))[0]).toMatchObject({ state: "unknown", code: null, token: null });
+    expect((await links(stub)).find((l) => l.send_id === 1)).toMatchObject({ state: "live" });
+  });
+
   it("moves only a claimed record", async () => {
     const { stub } = await drawn();
     await runInDurableObject(stub, (instance: Drawing) => {
@@ -417,35 +427,124 @@ describe("recordOutcome", () => {
   });
 });
 
+/** The organizer's recorded organizer-triggered emails in the rolling 24 hours. */
+async function emailUsage(email: string): Promise<number> {
+  return runInDurableObject(organizerStub(env, email), (_i, state) =>
+    state.storage.sql
+      .exec<{ n: number }>("SELECT COALESCE(SUM(count), 0) AS n FROM usage WHERE kind = 'email'")
+      .one().n,
+  );
+}
+
+/** Run the alarm until no pending send of any kind is left; fails if that never happens. */
+async function runUntilQuiet(stub: Stub): Promise<number> {
+  for (let runs = 1; runs <= 10; runs++) {
+    await runDurableObjectAlarm(stub);
+    if (!(await sends(stub)).some((r) => r.state === "pending")) return runs;
+  }
+  throw new Error("pending sends remained after 10 alarm runs");
+}
+
 describe("the organizer email cap", () => {
-  it("fails a whole draw batch that would pass the cap, and sends and records nothing for it", async () => {
+  it("at 299 of 300, fails the whole Santa batch, then sends the draw confirmation as the 300th email", async () => {
     const owner = organizer();
     expect(await organizerStub(env, owner.email).reserveEmails(299, Date.now(), 300)).toBe(true);
     const { stub } = await drawn(owner);
 
-    await runDurableObjectAlarm(stub);
+    expect(await runUntilQuiet(stub)).toBeGreaterThan(1);
 
-    const santa = (await sends(stub)).filter((r) => r.kind === "santa");
+    const rows = await sends(stub);
+    const santa = rows.filter((r) => r.kind === "santa");
     expect(santa).toHaveLength(5);
     for (const row of santa) {
       expect(row).toMatchObject({ state: "failed", code: "E_ORGANIZER_DAILY_CAP", token: null });
     }
-    expect((await sends(stub)).some((r) => r.state === "sent")).toBe(false);
     expect(await links(stub)).toEqual([]);
-    // The refused batch recorded nothing: exactly one more email still fits under the cap.
-    expect(await organizerStub(env, owner.email).reserveEmails(1, Date.now(), 300)).toBe(true);
-    expect(await organizerStub(env, owner.email).reserveEmails(1, Date.now(), 300)).toBe(false);
+    // The refused batch cost nothing; the confirmation is reserved and sent, filling the cap.
+    expect(rows.filter((r) => r.kind !== "santa").map((r) => [r.kind, r.state])).toEqual([["draw_private", "sent"]]);
+    expect(await emailUsage(owner.email)).toBe(300);
   });
 
-  it("reserves the whole batch once when it fits", async () => {
+  it("at 300 of 300, sends no email at all, and records nothing more", async () => {
+    const owner = organizer();
+    expect(await organizerStub(env, owner.email).reserveEmails(300, Date.now(), 300)).toBe(true);
+    const { stub } = await drawn(owner);
+
+    await runUntilQuiet(stub);
+
+    const rows = await sends(stub);
+    expect(rows.some((r) => r.state === "sent")).toBe(false);
+    for (const row of rows) {
+      expect(row).toMatchObject({ state: "failed", code: "E_ORGANIZER_DAILY_CAP", token: null });
+    }
+    expect(rows.filter((r) => r.kind !== "santa").map((r) => r.kind)).toEqual(["draw_private"]);
+    expect(await emailUsage(owner.email)).toBe(300);
+  });
+
+  it("reserves the whole batch once when it fits, and refuses the confirmations past the cap", async () => {
     const owner = organizer();
     expect(await organizerStub(env, owner.email).reserveEmails(295, Date.now(), 300)).toBe(true);
     const { stub } = await drawn(owner);
 
+    await runUntilQuiet(stub);
+
+    const rows = await sends(stub);
+    expect(rows.filter((r) => r.kind === "santa").map((r) => r.state)).toEqual(Array(5).fill("sent"));
+    expect(rows.filter((r) => r.kind !== "santa").map((r) => [r.kind, r.state, r.code])).toEqual([
+      ["draw_private", "failed", "E_ORGANIZER_DAILY_CAP"],
+      ["all_sent", "failed", "E_ORGANIZER_DAILY_CAP"],
+    ]);
+    expect(await emailUsage(owner.email)).toBe(300);
+  });
+
+  it("reserves each confirmation once, so a fresh organizer's draw records 5 + 2 emails", async () => {
+    const owner = organizer();
+    const { stub } = await drawn(owner);
+
+    await runUntilQuiet(stub);
+
+    expect((await sends(stub)).every((r) => r.state === "sent")).toBe(true);
+    expect(await emailUsage(owner.email)).toBe(7);
+  });
+
+  it("never reserves a record again when it returns to pending after its reservation", async () => {
+    const owner = organizer();
+    expect(await organizerStub(env, owner.email).reserveEmails(295, Date.now(), 300)).toBe(true);
+    const { stub } = await drawn(owner);
     await runDurableObjectAlarm(stub);
+    expect(await emailUsage(owner.email)).toBe(300);
+
+    // Row 1 back to a due retry, keeping what its reservation wrote. If it were reserved a second
+    // time, the full cap would refuse it and fail it with E_ORGANIZER_DAILY_CAP.
+    await runInDurableObject(stub, (_i, state) => {
+      state.storage.sql.exec(
+        "UPDATE sends SET state = 'pending', attempts = 1, token = ? WHERE id = 1",
+        "A".repeat(43),
+      );
+    });
+
     await runDurableObjectAlarm(stub);
 
-    expect((await sends(stub)).filter((r) => r.kind === "santa").map((r) => r.state)).toEqual(Array(5).fill("sent"));
-    expect(await organizerStub(env, owner.email).reserveEmails(1, Date.now(), 300)).toBe(false);
+    expect((await sends(stub))[0]).toMatchObject({ state: "sent", code: null, token: null });
+    expect(await emailUsage(owner.email)).toBe(300);
+  });
+
+  it("never reserves a confirmation again when it returns to pending after its reservation", async () => {
+    const owner = organizer();
+    expect(await organizerStub(env, owner.email).reserveEmails(293, Date.now(), 300)).toBe(true);
+    const { stub } = await drawn(owner);
+    await runUntilQuiet(stub);
+    expect((await sends(stub)).every((r) => r.state === "sent")).toBe(true);
+    expect(await emailUsage(owner.email)).toBe(300);
+
+    // draw_private back to pending, keeping what its reservation wrote.
+    await runInDurableObject(stub, (_i, state) => {
+      state.storage.sql.exec("UPDATE sends SET state = 'pending' WHERE kind = 'draw_private'");
+    });
+
+    await runDurableObjectAlarm(stub);
+
+    expect((await sends(stub)).find((r) => r.kind === "draw_private")).toMatchObject({ state: "sent", code: null });
+    expect(await emailUsage(owner.email)).toBe(300);
   });
 });

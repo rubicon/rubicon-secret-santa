@@ -496,7 +496,19 @@ export class Drawing extends DurableObject<Env> {
       await this.reserveSantaBatch(meta, due, now);
       const allowed = this.allowedRecipients(meta);
       for (const row of due) {
+        if (row.kind !== "santa" && row.next_at === null && !(await this.reserveConfirmation(meta, row.id))) {
+          continue;
+        }
         if (!this.ctx.storage.transactionSync(() => this.claimRow(row.id))) continue;
+        // Make the claim durable before the email can leave. Output gates are documented to hold
+        // only "outgoing network messages (responses, fetch requests)"
+        // (https://developers.cloudflare.com/durable-objects/best-practices/rules-of-durable-objects/),
+        // not a send_email binding call. sync() "will resolve when [pending writes] complete"
+        // (https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/). Without it, a
+        // failed claim write could reset the object with the record still pending, and the email
+        // would go out twice.
+        await this.ctx.storage.sync();
+        if (this.readMeta() === null) return;
         let msg: OutboundEmail;
         try {
           msg = this.composeMessage(row.id, templates, config);
@@ -509,15 +521,16 @@ export class Drawing extends DurableObject<Env> {
         this.recordOutcome(row.id, outcome, Date.now());
       }
     }
-    this.queueOrganizerEmails(Date.now());
+    this.queueOrganizerEmails();
   }
 
   /**
    * Reserve every due Santa record that has not been reserved yet (next_at NULL) against the
    * organizer's rolling 24-hour email cap, all or nothing. Accepted: each gets next_at = now, which
    * marks it reserved, so a retry is never counted twice. Refused: each is claimed and failed with
-   * E_ORGANIZER_DAILY_CAP in one write. Organizer confirmations are queued with a next_at and are
-   * never reserved. A later task's organizer resend must set next_at back to NULL to be reserved.
+   * E_ORGANIZER_DAILY_CAP in one write. Organizer confirmations are reserved one at a time, just
+   * before their claim (reserveConfirmation), with the same marker. A later task's organizer resend
+   * must set next_at back to NULL to be reserved.
    */
   private async reserveSantaBatch(
     meta: MetaRow,
@@ -542,6 +555,26 @@ export class Drawing extends DurableObject<Env> {
         }
       }
     });
+  }
+
+  /**
+   * Reserve one organizer confirmation against the organizer email cap (spec section 8 counts the
+   * draw among organizer-triggered emails), once per record: accepted sets next_at = now, the same
+   * marker as a Santa record; refused claims and fails it with E_ORGANIZER_DAILY_CAP, so nothing is
+   * sent. True when it may be sent.
+   */
+  private async reserveConfirmation(meta: MetaRow, sendId: number): Promise<boolean> {
+    const now = Date.now();
+    const ok = await organizerStub(this.env, meta.organizer).reserveEmails(1, now, this.organizerEmailCap());
+    const sql = this.ctx.storage.sql;
+    this.ctx.storage.transactionSync(() => {
+      if (ok) {
+        sql.exec("UPDATE sends SET next_at = ? WHERE id = ? AND state = 'pending' AND next_at IS NULL", now, sendId);
+      } else if (this.claimRow(sendId)) {
+        this.applyOutcome(sendId, { state: "failed", code: "E_ORGANIZER_DAILY_CAP" }, now);
+      }
+    });
+    return ok;
   }
 
   /** Claim a record, pending -> sending. Must run inside a synchronous transaction. */
@@ -621,10 +654,10 @@ export class Drawing extends DurableObject<Env> {
 
   /**
    * Queue one draw confirmation per version once its Santa records exist, and one all-sent
-   * confirmation once every Santa record of the version is `sent`. Queued with next_at = now, so
-   * they are due at once and never reserved against the cap.
+   * confirmation once every Santa record of the version is `sent`. Queued with next_at NULL: due at
+   * once, and not yet reserved against the cap.
    */
-  private queueOrganizerEmails(now: number): void {
+  private queueOrganizerEmails(): void {
     const sql = this.ctx.storage.sql;
     this.ctx.storage.transactionSync(() => {
       const meta = this.readMeta();
@@ -641,10 +674,9 @@ export class Drawing extends DurableObject<Env> {
         sql.exec("SELECT 1 FROM sends WHERE kind = ? AND version = ? LIMIT 1", kind, v).toArray().length > 0;
       const queue = (kind: TemplateKind): void => {
         sql.exec(
-          "INSERT INTO sends (kind, participant, version, state, next_at) VALUES (?, NULL, ?, 'pending', ?)",
+          "INSERT INTO sends (kind, participant, version, state, next_at) VALUES (?, NULL, ?, 'pending', NULL)",
           kind,
           v,
-          now,
         );
       };
       if (!exists("draw_private")) queue("draw_private");
