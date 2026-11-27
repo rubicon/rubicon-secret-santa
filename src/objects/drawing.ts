@@ -4,7 +4,19 @@ import { canManageDrawing, type Caller } from "../core/authz";
 import { DAY_MS, type Caps } from "../core/caps";
 import { draw } from "../core/draw";
 import { cryptoRng } from "../core/random";
+import {
+  MAX_SEND_RETRIES,
+  canTransition,
+  retryDelayMs,
+  type SendOutcome,
+  type SendState,
+} from "../core/send-state";
+import { renderEmail, type Template, type TemplateKind } from "../core/templates";
+import { generateToken, hashToken, matchLink } from "../core/token";
 import { isWellFormedEmail, normalizeEmail, validateDraft, type DrawingDraft } from "../core/validate";
+import { sendEmail, type OutboundEmail } from "../email/mailer";
+import { parseConfig, type AppConfig } from "../env";
+import { organizerStub } from "./organizer";
 import { registryStub } from "./registry";
 
 /** `delete_at` = `created_at` + 90 days, fixed at creation (spec section 11). */
@@ -21,6 +33,9 @@ const MAX_CLOCK_SKEW_MS = 5 * 60 * 1000;
 
 /** First delay before retrying a failed alarm or deletion confirmation; doubles per attempt. */
 const RETRY_BASE_MS = 60_000;
+
+/** The `operation` value while the alarm's send batch runs. */
+const SEND_OPERATION = "send";
 
 export interface CreateInit {
   draft: DrawingDraft;
@@ -82,6 +97,7 @@ const SCHEMA = [
   "CREATE TABLE IF NOT EXISTS exclusions (a INTEGER, b INTEGER)",
   "CREATE TABLE IF NOT EXISTS assignment (giver INTEGER PRIMARY KEY REFERENCES participants(id), recipient INTEGER REFERENCES participants(id))",
   "CREATE TABLE IF NOT EXISTS sends (id INTEGER PRIMARY KEY, kind TEXT CHECK (kind IN ('santa', 'draw_private', 'all_sent')), participant INTEGER, version INTEGER, state TEXT, code TEXT, attempts INTEGER DEFAULT 0, next_at INTEGER, token TEXT)",
+  "CREATE TABLE IF NOT EXISTS links (id INTEGER PRIMARY KEY, participant INTEGER REFERENCES participants(id), hash TEXT UNIQUE, state TEXT CHECK (state IN ('live', 'pending')), send_id INTEGER)",
 ];
 
 function isCaller(caller: unknown): caller is Caller {
@@ -133,6 +149,22 @@ function deliveryOf(state: string | undefined): Delivery {
 export class Drawing extends DurableObject<Env> {
   /** Failed retries since the last success, for backoff only; a fresh instance starts again at 0. */
   private retries = 0;
+
+  /**
+   * Storage only. A fresh instance means the previous one stopped, possibly mid-send: every record
+   * still `sending` becomes `unknown` (never resent automatically), and a send batch's `operation`
+   * flag, which only the stopped instance could clear, is cleared. Writes nothing on an object that
+   * was never created.
+   */
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    const sql = ctx.storage.sql;
+    if (!hasTable(sql, "meta")) return;
+    ctx.storage.transactionSync(() => {
+      markInterruptedSends(sql);
+      sql.exec("UPDATE meta SET operation = NULL WHERE operation = ?", SEND_OPERATION);
+    });
+  }
 
   async create(init: CreateInit): Promise<CreateResult> {
     if (await this.expireIfDue(Date.now())) return { ok: false, error: "exists" };
@@ -195,21 +227,31 @@ export class Drawing extends DurableObject<Env> {
       return { kind: "busy" };
     }
 
+    // Each participant's private link. Hashing is asynchronous, so it runs before the transaction;
+    // the transaction re-checks everything, and unused links from a refused draw are dropped.
+    let links: Map<number, { token: string; hash: string }> | null = null;
+    if (meta.operation === null && meta.drawn === 0) {
+      const ids = this.participantIds();
+      const tokens = ids.map(() => generateToken());
+      const hashes = await Promise.all(tokens.map((t) => hashToken(t)));
+      links = new Map(ids.map((id, i) => [id, { token: tokens[i]!, hash: hashes[i]! }]));
+    }
+
     let drewNow = false;
     const result = this.ctx.storage.transactionSync((): DrawNamesResult => {
       const m = this.readMeta();
       if (m === null) return { kind: "not_found" };
-      // `operation` is set only while a multi-step operation (a later task's send batch or edit)
-      // is in progress; the draw itself completes inside this transaction and leaves it NULL.
+      // `operation` is set while a multi-step operation (the alarm's send batch, a later task's
+      // edit) is in progress; the draw itself completes inside this transaction and leaves it NULL.
       if (m.operation !== null || m.drawn === 1) {
         return m.op_key === idemKey ? storedResult(m.op_result) : { kind: "busy" };
       }
 
       const sql = this.ctx.storage.sql;
-      const ids = sql
-        .exec<{ id: number }>("SELECT id FROM participants ORDER BY id")
-        .toArray()
-        .map((r) => r.id);
+      const ids = this.participantIds();
+      if (links === null || ids.length !== links.size || !ids.every((id) => links!.has(id))) {
+        return { kind: "busy" };
+      }
       const indexOf = new Map(ids.map((id, i) => [id, i]));
       const excluded = sql
         .exec<{ a: number; b: number }>("SELECT a, b FROM exclusions")
@@ -224,10 +266,23 @@ export class Drawing extends DurableObject<Env> {
         sql.exec("INSERT INTO assignment (giver, recipient) VALUES (?, ?)", ids[giver]!, ids[recipient]!);
       });
       for (const id of ids) {
+        const link = links.get(id)!;
+        // next_at stays NULL: the alarm reserves a Santa row against the organizer email cap
+        // while its next_at is NULL, then sets it (see sendDue).
+        const sendId = sql
+          .exec<{ id: number }>(
+            "INSERT INTO sends (kind, participant, version, state, token) VALUES ('santa', ?, ?, 'pending', ?) RETURNING id",
+            id,
+            version,
+            link.token,
+          )
+          .one().id;
+        // The first link for a participant is live at once; there is no older link to keep.
         sql.exec(
-          "INSERT INTO sends (kind, participant, version, state, token) VALUES ('santa', ?, ?, 'pending', NULL)",
+          "INSERT INTO links (participant, hash, state, send_id) VALUES (?, ?, 'live', ?)",
           id,
-          version,
+          link.hash,
+          sendId,
         );
       }
       sql.exec(
@@ -239,8 +294,9 @@ export class Drawing extends DurableObject<Env> {
       drewNow = true;
       return { kind: "drawn" };
     });
-    // The alarm runs the sends (spec section 10: sends run in the alarm, not in the request).
-    if (drewNow) await this.ctx.storage.setAlarm(Date.now());
+    // The alarm runs the sends (spec section 10: sends run in the alarm, not in the request). A
+    // repeated request re-arms it too, in case the first one stopped before setting it.
+    if (drewNow || result.kind === "drawn") await this.armSendAlarm();
     return result;
   }
 
@@ -338,10 +394,30 @@ export class Drawing extends DurableObject<Env> {
   }
 
   /**
+   * The email for one send record. A Santa message needs the record's raw token, which exists only
+   * while the record is `pending` or `sending`; organizer-addressed kinds read only counts. The
+   * alarm uses the same composition with templates and config read once per batch.
+   */
+  async buildMessage(sendId: number): Promise<OutboundEmail> {
+    const config = parseConfig(this.env);
+    const templates = await registryStub(this.env).getTemplates();
+    return this.composeMessage(sendId, templates, config);
+  }
+
+  /**
+   * Record the result of one send. The only code that moves a claimed record out of `sending`,
+   * and the only place link rules run. A result for a superseded version is recorded and triggers
+   * nothing: no link change, and no retry.
+   */
+  recordOutcome(sendId: number, outcome: SendOutcome, now: number): void {
+    this.ctx.storage.transactionSync(() => this.applyOutcome(sendId, outcome, now));
+  }
+
+  /**
    * Past `delete_at`: purge, then confirm with the registry. On an object already purged (a
-   * confirmation that failed earlier): confirm again. Otherwise run sends (a later task) and set
-   * the next alarm. Every path catches its errors and leaves an alarm set when work remains, so
-   * the runtime's six retries never run out.
+   * confirmation that failed earlier): confirm again. Otherwise run one send batch and set the next
+   * alarm to the earliest pending send, capped at `delete_at`. Every path catches its errors and
+   * leaves an alarm set when work remains, so the runtime's six retries never run out.
    */
   async alarm(): Promise<void> {
     try {
@@ -354,12 +430,360 @@ export class Drawing extends DurableObject<Env> {
         await this.deleteEverything();
         return;
       }
-      // Sends arrive with the sending task; until then the next alarm is the deletion.
-      await this.ctx.storage.setAlarm(meta.delete_at);
+      const ran = await this.runSendBatch();
+      // Read storage right before setting the alarm, with no await in between, so a draw that
+      // committed during the batch is seen and its alarm is not pushed back.
+      const after = this.readMeta();
+      // Deleted during the batch: deleteNow confirmed, and left its own retry alarm if needed.
+      if (after === null) return;
+      const now = Date.now();
+      // Another operation held the flag: try again shortly.
+      const next = ran ? this.nextAlarmAt(after, now) : Math.min(now + RETRY_BASE_MS, after.delete_at);
+      await this.ctx.storage.setAlarm(next);
       this.retries = 0;
     } catch {
-      await this.ctx.storage.setAlarm(Date.now() + this.nextRetryDelay());
+      await this.ctx.storage.setAlarm(this.capAtDeleteAt(Date.now() + this.nextRetryDelay()));
     }
+  }
+
+  /**
+   * One send batch under the `operation` flag (spec section 10, "Concurrency guards"), so a draw
+   * or edit that arrives while it awaits a send is refused. The flag is cleared on every exit; the
+   * constructor clears it if the instance stops mid-batch. No `blockConcurrencyWhile` is held.
+   * False when another operation holds the flag.
+   */
+  private async runSendBatch(): Promise<boolean> {
+    const sql = this.ctx.storage.sql;
+    const started = this.ctx.storage.transactionSync((): boolean => {
+      const m = this.readMeta();
+      if (m === null || m.operation !== null) return false;
+      sql.exec("UPDATE meta SET operation = ?", SEND_OPERATION);
+      return true;
+    });
+    if (!started) return false;
+    try {
+      await this.sendDue();
+    } finally {
+      if (this.readMeta() !== null) {
+        sql.exec("UPDATE meta SET operation = NULL WHERE operation = ?", SEND_OPERATION);
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Send every due `pending` record of the current version, then queue the organizer
+   * confirmations. Everything that can fail without sending (config, templates, the cap
+   * reservation) runs before any record is claimed, so a failure there leaves every record
+   * `pending` for the retry alarm.
+   */
+  private async sendDue(): Promise<void> {
+    const sql = this.ctx.storage.sql;
+    const meta = this.readMeta();
+    if (meta === null) return;
+    const now = Date.now();
+    // COALESCE: a Santa record not yet reserved has a NULL next_at and is due at once.
+    const due = sql
+      .exec<{ id: number; kind: string; next_at: number | null }>(
+        "SELECT id, kind, next_at FROM sends WHERE state = 'pending' AND version = ? AND COALESCE(next_at, 0) <= ? ORDER BY id",
+        meta.version,
+        now,
+      )
+      .toArray();
+    if (due.length > 0) {
+      const config = parseConfig(this.env);
+      const templates = await registryStub(this.env).getTemplates();
+      await this.reserveSantaBatch(meta, due, now);
+      const allowed = this.allowedRecipients(meta);
+      for (const row of due) {
+        if (!this.ctx.storage.transactionSync(() => this.claimRow(row.id))) continue;
+        let msg: OutboundEmail;
+        try {
+          msg = this.composeMessage(row.id, templates, config);
+        } catch {
+          this.recordOutcome(row.id, { state: "failed", code: "E_BUILD_FAILED" }, Date.now());
+          continue;
+        }
+        const outcome = await sendEmail(this.env.EMAIL, msg, allowed, config.sender);
+        if (this.readMeta() === null) return;
+        this.recordOutcome(row.id, outcome, Date.now());
+      }
+    }
+    this.queueOrganizerEmails(Date.now());
+  }
+
+  /**
+   * Reserve every due Santa record that has not been reserved yet (next_at NULL) against the
+   * organizer's rolling 24-hour email cap, all or nothing. Accepted: each gets next_at = now, which
+   * marks it reserved, so a retry is never counted twice. Refused: each is claimed and failed with
+   * E_ORGANIZER_DAILY_CAP in one write. Organizer confirmations are queued with a next_at and are
+   * never reserved. A later task's organizer resend must set next_at back to NULL to be reserved.
+   */
+  private async reserveSantaBatch(
+    meta: MetaRow,
+    due: Array<{ id: number; kind: string; next_at: number | null }>,
+    now: number,
+  ): Promise<void> {
+    const unreserved = due.filter((r) => r.kind === "santa" && r.next_at === null).map((r) => r.id);
+    // reserveEmails refuses a count of 0, so it is never called for an empty batch.
+    if (unreserved.length === 0) return;
+    const ok = await organizerStub(this.env, meta.organizer).reserveEmails(
+      unreserved.length,
+      now,
+      this.organizerEmailCap(),
+    );
+    const sql = this.ctx.storage.sql;
+    this.ctx.storage.transactionSync(() => {
+      for (const id of unreserved) {
+        if (ok) {
+          sql.exec("UPDATE sends SET next_at = ? WHERE id = ? AND state = 'pending' AND next_at IS NULL", now, id);
+        } else if (this.claimRow(id)) {
+          this.applyOutcome(id, { state: "failed", code: "E_ORGANIZER_DAILY_CAP" }, now);
+        }
+      }
+    });
+  }
+
+  /** Claim a record, pending -> sending. Must run inside a synchronous transaction. */
+  private claimRow(sendId: number): boolean {
+    const sql = this.ctx.storage.sql;
+    const row = sql.exec<{ state: string }>("SELECT state FROM sends WHERE id = ?", sendId).toArray()[0];
+    if (row === undefined || !isSendState(row.state) || !canTransition(row.state, "sending")) return false;
+    sql.exec("UPDATE sends SET state = 'sending' WHERE id = ?", sendId);
+    return true;
+  }
+
+  /**
+   * Must run inside a synchronous transaction. The raw token is nulled in the same write that
+   * records the outcome, except on a retry, which goes back to `pending` and reuses it.
+   */
+  private applyOutcome(sendId: number, outcome: SendOutcome, now: number): void {
+    const sql = this.ctx.storage.sql;
+    const meta = this.readMeta();
+    if (meta === null) return;
+    const row = sql
+      .exec<{ kind: string; version: number; state: string; attempts: number }>(
+        "SELECT kind, version, state, attempts FROM sends WHERE id = ?",
+        sendId,
+      )
+      .toArray()[0];
+    if (row === undefined || row.state !== "sending") return;
+    const current = row.version === meta.version;
+
+    if (outcome.state === "retry") {
+      const attempts = row.attempts + 1;
+      if (current && attempts < MAX_SEND_RETRIES) {
+        sql.exec(
+          "UPDATE sends SET state = 'pending', code = ?, attempts = ?, next_at = ? WHERE id = ?",
+          outcome.code,
+          attempts,
+          now + retryDelayMs(row.attempts),
+          sendId,
+        );
+        return;
+      }
+      sql.exec(
+        "UPDATE sends SET state = 'failed', code = ?, attempts = ?, token = NULL WHERE id = ?",
+        outcome.code,
+        attempts,
+        sendId,
+      );
+      if (current) this.applyLinkRule(sendId, "failed");
+      return;
+    }
+
+    const state: SendState =
+      outcome.state === "sent" ? "sent" : outcome.state === "failed" ? "failed" : "unknown";
+    const code = outcome.state === "failed" ? outcome.code : null;
+    if (!canTransition("sending", state)) return;
+    sql.exec("UPDATE sends SET state = ?, code = ?, token = NULL WHERE id = ?", state, code, sendId);
+    if (current && row.kind === "santa") this.applyLinkRule(sendId, state);
+  }
+
+  /**
+   * Spec section 8, private links. Sent: this record's link becomes live and the participant's
+   * older link is voided. Failed: no email carried this record's link, so it is dropped and any
+   * older link stays valid. Unknown: the email may have arrived, so every link stays as it is.
+   */
+  private applyLinkRule(sendId: number, state: SendState): void {
+    const sql = this.ctx.storage.sql;
+    const link = sql
+      .exec<{ id: number; participant: number }>("SELECT id, participant FROM links WHERE send_id = ?", sendId)
+      .toArray()[0];
+    if (link === undefined) return;
+    if (state === "sent") {
+      sql.exec("DELETE FROM links WHERE participant = ? AND id != ?", link.participant, link.id);
+      sql.exec("UPDATE links SET state = 'live' WHERE id = ?", link.id);
+    } else if (state === "failed") {
+      sql.exec("DELETE FROM links WHERE id = ?", link.id);
+    }
+  }
+
+  /**
+   * Queue one draw confirmation per version once its Santa records exist, and one all-sent
+   * confirmation once every Santa record of the version is `sent`. Queued with next_at = now, so
+   * they are due at once and never reserved against the cap.
+   */
+  private queueOrganizerEmails(now: number): void {
+    const sql = this.ctx.storage.sql;
+    this.ctx.storage.transactionSync(() => {
+      const meta = this.readMeta();
+      if (meta === null || meta.drawn !== 1) return;
+      const v = meta.version;
+      const santa = sql
+        .exec<{ total: number; sent: number }>(
+          "SELECT COUNT(*) AS total, COALESCE(SUM(state = 'sent'), 0) AS sent FROM sends WHERE kind = 'santa' AND version = ?",
+          v,
+        )
+        .one();
+      if (santa.total === 0) return;
+      const exists = (kind: TemplateKind): boolean =>
+        sql.exec("SELECT 1 FROM sends WHERE kind = ? AND version = ? LIMIT 1", kind, v).toArray().length > 0;
+      const queue = (kind: TemplateKind): void => {
+        sql.exec(
+          "INSERT INTO sends (kind, participant, version, state, next_at) VALUES (?, NULL, ?, 'pending', ?)",
+          kind,
+          v,
+          now,
+        );
+      };
+      if (!exists("draw_private")) queue("draw_private");
+      if (santa.sent === santa.total && !exists("all_sent")) queue("all_sent");
+    });
+  }
+
+  /** Synchronous: the subject and both bodies from the templates, for one send record. */
+  private composeMessage(
+    sendId: number,
+    templates: Record<TemplateKind, Template>,
+    config: AppConfig,
+  ): OutboundEmail {
+    const sql = this.ctx.storage.sql;
+    const meta = this.readMeta();
+    if (meta === null) throw new Error("The drawing holds nothing.");
+    const row = sql
+      .exec<{ kind: string; participant: number | null; version: number; token: string | null }>(
+        "SELECT kind, participant, version, token FROM sends WHERE id = ?",
+        sendId,
+      )
+      .toArray()[0];
+    if (row === undefined) throw new Error("No such send record.");
+    const { organizer_name } = sql
+      .exec<{ organizer_name: string | null }>("SELECT organizer_name FROM meta LIMIT 1")
+      .one();
+    const common = {
+      drawing_name: meta.name,
+      exchange_date: meta.exchange_date ?? "",
+      budget: meta.budget ?? "",
+      organizer_name: organizer_name ?? "",
+    };
+
+    if (row.kind === "santa") {
+      // The assignment table holds only the current version's assignment.
+      if (row.version !== meta.version) throw new Error("The send record belongs to a voided assignment.");
+      if (typeof row.token !== "string") throw new Error("The send record holds no link token.");
+      const giver = sql
+        .exec<{ name: string; email: string }>("SELECT name, email FROM participants WHERE id = ?", row.participant)
+        .toArray()[0];
+      const recipient = sql
+        .exec<{ name: string; label: string | null }>(
+          "SELECT p.name, p.label FROM assignment a JOIN participants p ON p.id = a.recipient WHERE a.giver = ?",
+          row.participant,
+        )
+        .toArray()[0];
+      if (giver === undefined || recipient === undefined) throw new Error("The send record has no assignment.");
+      const rendered = renderEmail(
+        "santa",
+        templates.santa,
+        {
+          ...common,
+          participant_name: giver.name,
+          // The label tells apart two people with the same name (spec section 9).
+          recipient_name: recipient.label === null ? recipient.name : `${recipient.name} (${recipient.label})`,
+          match_link: matchLink(config.origin, this.ctx.id.toString(), row.token),
+        },
+        config.appName,
+      );
+      return { to: giver.email, from: config.sender, ...rendered };
+    }
+
+    if (row.kind !== "draw_private" && row.kind !== "all_sent") throw new Error("Unknown send kind.");
+    // Counts only: no name, email or pairing reaches an organizer-addressed message.
+    const sent = sql
+      .exec<{ n: number }>(
+        "SELECT COUNT(*) AS n FROM sends WHERE kind = 'santa' AND version = ? AND state = 'sent'",
+        row.version,
+      )
+      .one().n;
+    const total = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM participants").one().n;
+    const rendered = renderEmail(
+      row.kind,
+      templates[row.kind],
+      { ...common, sent_count: String(sent), participant_count: String(total) },
+      config.appName,
+    );
+    return { to: meta.organizer, from: config.sender, ...rendered };
+  }
+
+  /** Spec section 10: a send goes only to a participant of this drawing or to its organizer. */
+  private allowedRecipients(meta: MetaRow): Set<string> {
+    const allowed = new Set(
+      this.ctx.storage.sql
+        .exec<{ email: string }>("SELECT email FROM participants")
+        .toArray()
+        .map((r) => r.email),
+    );
+    allowed.add(meta.organizer);
+    return allowed;
+  }
+
+  /** The stored cap; NaN when it is missing or unreadable, which reserveEmails refuses. */
+  private organizerEmailCap(): number {
+    try {
+      const { caps } = this.ctx.storage.sql.exec<{ caps: string }>("SELECT caps FROM meta LIMIT 1").one();
+      const parsed = JSON.parse(caps) as Partial<Caps> | null;
+      const cap = parsed?.maxOrganizerEmailsPerDay;
+      return typeof cap === "number" ? cap : Number.NaN;
+    } catch {
+      return Number.NaN;
+    }
+  }
+
+  /** The earliest pending send of the current version (due now if unreserved), else `delete_at`. */
+  private nextAlarmAt(meta: MetaRow, now: number): number {
+    const { at } = this.ctx.storage.sql
+      .exec<{ at: number | null }>(
+        "SELECT MIN(COALESCE(next_at, 0)) AS at FROM sends WHERE state = 'pending' AND version = ?",
+        meta.version,
+      )
+      .one();
+    if (at === null) return meta.delete_at;
+    return Math.min(Math.max(at, now), meta.delete_at);
+  }
+
+  /** Move the alarm earlier if a pending send needs it; never later. */
+  private async armSendAlarm(): Promise<void> {
+    const current = await this.ctx.storage.getAlarm();
+    const meta = this.readMeta();
+    if (meta === null) return;
+    const target = this.nextAlarmAt(meta, Date.now());
+    if (current === null || target < current) await this.ctx.storage.setAlarm(target);
+  }
+
+  private capAtDeleteAt(at: number): number {
+    try {
+      const meta = this.readMeta();
+      return meta === null ? at : Math.min(at, meta.delete_at);
+    } catch {
+      return at;
+    }
+  }
+
+  private participantIds(): number[] {
+    return this.ctx.storage.sql
+      .exec<{ id: number }>("SELECT id FROM participants ORDER BY id")
+      .toArray()
+      .map((r) => r.id);
   }
 
   /** Past `delete_at`: delete everything, tell the registry, and report true. */
@@ -415,6 +839,27 @@ export class Drawing extends DurableObject<Env> {
       .toArray();
     return rows[0] ?? null;
   }
+}
+
+const SEND_STATES: ReadonlySet<string> = new Set(["pending", "sending", "sent", "failed", "unknown"]);
+
+function isSendState(value: string): value is SendState {
+  return SEND_STATES.has(value);
+}
+
+function hasTable(sql: SqlStorage, name: string): boolean {
+  return sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", name).toArray().length > 0;
+}
+
+/**
+ * Every send record still `sending` becomes `unknown`, with its raw token nulled in the same write:
+ * the instance that claimed it stopped, so acceptance cannot be ruled out and it is never resent
+ * automatically (spec section 10). Returns the number of records marked.
+ */
+export function markInterruptedSends(sql: SqlStorage): number {
+  if (!hasTable(sql, "sends")) return 0;
+  return sql.exec("UPDATE sends SET state = 'unknown', token = NULL WHERE state = 'sending' RETURNING id").toArray()
+    .length;
 }
 
 function storedResult(raw: string | null): DrawNamesResult {

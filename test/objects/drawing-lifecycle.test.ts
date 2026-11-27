@@ -270,9 +270,11 @@ describe("drawNames", () => {
         code: null,
         attempts: 0,
         next_at: null,
-        token: null,
+        // The raw link token is held only while the record is pending or sending.
+        token: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/),
       })),
     );
+    expect(new Set(first.sends.map((s) => s.token)).size).toBe(5);
   });
 
   it("refuses a second draw with a different key and leaves the assignment alone", async () => {
@@ -352,12 +354,14 @@ describe("drawNames", () => {
     expectNoPairing(await stub.organizerView(ADMIN));
   });
 
-  it("schedules the alarm, whose run sets the next alarm back to delete_at", async () => {
+  it("schedules the alarm, whose runs send everything and set the next alarm back to delete_at", async () => {
     const owner = organizer();
     const now = Date.now();
     const { stub } = await created(owner, draft(), now);
     await stub.drawNames(owner, "key-1");
-    // The draw sets the alarm to fire now; run it if it has not already run on its own.
+    // The draw sets the alarm to fire now. The first run sends the Santa emails and queues the
+    // organizer confirmations, so its next alarm is due now too; the second run sends those.
+    await runDurableObjectAlarm(stub);
     await runDurableObjectAlarm(stub);
     expect(await alarmOf(stub)).toBe(now + RETENTION_MS);
     expect((await snapshot(stub)).assignment).toHaveLength(5);
