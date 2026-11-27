@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { env } from "cloudflare:workers";
-import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import { evictDurableObject, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { DAY_MS, DEFAULT_CAPS } from "../../src/core/caps";
 import { DEFAULT_TEMPLATES } from "../../src/core/templates";
@@ -33,16 +33,24 @@ async function registryRows(stub: Stub) {
   );
 }
 
+// A row whose organizer is NULL makes confirmDeleted throw a real TypeError (no mocks).
+async function breakOrganizer(stub: Stub, id: string) {
+  await runInDurableObject(stub, (_i, state) => {
+    state.storage.sql.exec("UPDATE drawings SET organizer = NULL WHERE id = ?", id);
+  });
+}
+
 function entry(id: string, organizer: string, deleteAt: number) {
   return { id, name: "Drawing", organizer, createdAt: deleteAt - 1000, deleteAt };
 }
 
 async function putInDrawing(id: string) {
   const stub = drawingStub(env, id)!;
-  await runInDurableObject(stub, (_i, state) => {
+  await runInDurableObject(stub, async (_i, state) => {
     state.storage.sql.exec("CREATE TABLE secret (v TEXT)");
     state.storage.sql.exec("INSERT INTO secret (v) VALUES ('x')");
-    return state.storage.put("k", "v");
+    await state.storage.put("k", "v");
+    await state.storage.setAlarm(Date.now() + 1000 * DAY_MS);
   });
 }
 
@@ -53,7 +61,7 @@ async function drawingIsEmpty(id: string): Promise<boolean> {
     const tables = state.storage.sql
       .exec("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE '_cf_%'")
       .toArray();
-    return keys.size === 0 && tables.length === 0;
+    return keys.size === 0 && tables.length === 0 && (await state.storage.getAlarm()) === null;
   });
 }
 
@@ -296,5 +304,130 @@ describe("listOverdue", () => {
 
   it("is empty on a fresh registry", async () => {
     expect(await freshRegistry().listOverdue(Date.now())).toEqual([]);
+  });
+});
+
+describe("alarm error handling", () => {
+  it("catches a throwing entry, keeps it with its attempt recorded, and still processes the others", async () => {
+    const stub = freshRegistry();
+    const email = organizerEmail();
+    const bad = newDrawingId();
+    const good = newDrawingId();
+    await putInDrawing(bad);
+    await putInDrawing(good);
+    await stub.registerDrawing(entry(bad, email, Date.now() - 2000));
+    await stub.registerDrawing(entry(good, email, Date.now() - 1000));
+    await breakOrganizer(stub, bad);
+
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+
+    const rows = await registryRows(stub);
+    expect(rows.map((r) => r.id)).toEqual([bad]);
+    expect(rows[0]!.attempts).toBe(1);
+    expect(rows[0]!.last_attempt_at).not.toBeNull();
+    expect(await drawingIsEmpty(good)).toBe(true);
+    const alarm = await runInDurableObject(stub, (_i, state) => state.storage.getAlarm());
+    expect(Math.abs(alarm! - (Date.now() + DAY_MS))).toBeLessThan(60_000);
+  });
+
+  it("keeps the registry entry on the work list when the organizer cleanup fails", async () => {
+    const stub = freshRegistry();
+    const id = newDrawingId();
+    await stub.registerDrawing(entry(id, organizerEmail(), Date.now() - 1000));
+    await breakOrganizer(stub, id);
+
+    await runDurableObjectAlarm(stub);
+
+    const rows = await registryRows(stub);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.attempts).toBe(1);
+  });
+});
+
+describe("constructor alarm", () => {
+  it("leaves an alarm that is already set unchanged when the object is created again", async () => {
+    const stub = freshRegistry();
+    await stub.getCaps();
+    const known = Date.now() + 3 * 60 * 60 * 1000;
+    await runInDurableObject(stub, (_i, state) => state.storage.setAlarm(known));
+
+    // evictDurableObject tears down the instance; the next call runs the constructor again.
+    await evictDurableObject(stub);
+    await stub.getCaps();
+
+    expect(await runInDurableObject(stub, (_i, state) => state.storage.getAlarm())).toBe(known);
+  });
+});
+
+describe("markDueNow never extends delete_at", () => {
+  it("keeps an already overdue entry overdue", async () => {
+    const stub = freshRegistry();
+    const email = organizerEmail();
+    const id = newDrawingId();
+    const now = 100 * DAY_MS;
+    const deleteAt = now - 5 * DAY_MS;
+    await stub.registerDrawing({ id, name: "Stuck", organizer: email, createdAt: 1, deleteAt });
+
+    await stub.markDueNow(id, now);
+
+    expect(await stub.listOverdue(now)).toEqual([{ id, name: "Stuck", organizer: email, deleteAt }]);
+  });
+
+  it("does not move a due time later even when given a later now", async () => {
+    const stub = freshRegistry();
+    const id = newDrawingId();
+    await stub.registerDrawing(entry(id, organizerEmail(), 5000));
+    await stub.markDueNow(id, 9_000_000);
+    expect((await registryRows(stub))[0]!.delete_at).toBe(5000);
+  });
+});
+
+describe("refuses non-integer timestamps", () => {
+  const base = () => ({ id: newDrawingId(), name: "D", organizer: organizerEmail(), createdAt: 1000, deleteAt: 5000 });
+
+  it.each([
+    ["NaN createdAt", { createdAt: NaN }],
+    ["NaN deleteAt", { deleteAt: NaN }],
+    ["Infinity deleteAt", { deleteAt: Infinity }],
+    ["fractional deleteAt", { deleteAt: 5000.5 }],
+    ["deleteAt before createdAt", { deleteAt: 999 }],
+    ["empty id", { id: "" }],
+    ["empty organizer", { organizer: "   " }],
+  ])("registerDrawing refuses %s without storing anything", async (_label, override) => {
+    const stub = freshRegistry();
+    expect(await stub.registerDrawing({ ...base(), ...override })).toEqual({ ok: false, error: "invalid" });
+    expect(await registryRows(stub)).toEqual([]);
+  });
+
+  it("registerDrawing accepts a valid entry and reports ok", async () => {
+    const stub = freshRegistry();
+    expect(await stub.registerDrawing(base())).toEqual({ ok: true });
+    expect(await registryRows(stub)).toHaveLength(1);
+  });
+
+  it("registerDrawing stores the organizer lowercase and trimmed", async () => {
+    const stub = freshRegistry();
+    const e = base();
+    await stub.registerDrawing({ ...e, organizer: `  ${e.organizer.toUpperCase()} ` });
+    const rows = await runInDurableObject(stub, (_i, state) =>
+      state.storage.sql.exec<{ organizer: string }>("SELECT organizer FROM drawings").toArray(),
+    );
+    expect(rows[0]!.organizer).toBe(e.organizer);
+  });
+
+  it("markDueNow refuses a NaN time and leaves the entry unchanged", async () => {
+    const stub = freshRegistry();
+    const e = base();
+    await stub.registerDrawing(e);
+    expect(await stub.markDueNow(e.id, NaN)).toEqual({ ok: false, error: "invalid" });
+    expect((await registryRows(stub))[0]!.delete_at).toBe(5000);
+  });
+
+  it("markDueNow reports ok for a valid time", async () => {
+    const stub = freshRegistry();
+    const e = base();
+    await stub.registerDrawing(e);
+    expect(await stub.markDueNow(e.id, 10)).toEqual({ ok: true });
+    expect((await registryRows(stub))[0]!.delete_at).toBe(10);
   });
 });

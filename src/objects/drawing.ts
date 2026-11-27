@@ -19,9 +19,11 @@ export class Drawing extends DurableObject<Env> {
 
 /** The stub for a drawing id, or null when the string is not a valid Drawing object id. */
 export function drawingStub(env: Env, id: string): DurableObjectStub<Drawing> | null {
+  let objectId: DurableObjectId;
   try {
-    return env.DRAWING.get(env.DRAWING.idFromString(id));
+    objectId = env.DRAWING.idFromString(id);
   } catch {
     return null;
   }
+  return env.DRAWING.get(objectId);
 }

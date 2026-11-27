@@ -4,6 +4,7 @@ import { DAY_MS, DEFAULT_CAPS, type Caps } from "../core/caps";
 import { DEFAULT_TEMPLATES, type Template, type TemplateKind } from "../core/templates";
 import { drawingStub } from "./drawing";
 import { organizerStub } from "./organizer";
+import { normalizeEmail } from "../core/validate";
 
 export interface RegistryEntry {
   id: string;
@@ -19,6 +20,8 @@ export interface OverdueEntry {
   organizer: string;
   deleteAt: number;
 }
+
+export type RegistryWriteResult = { ok: true } | { ok: false; error: "invalid" };
 
 /** True for a non-negative integer; false for NaN, null, fractions, negatives and non-numbers. */
 function isValidCap(value: unknown): value is number {
@@ -77,20 +80,45 @@ export class Registry extends DurableObject<Env> {
     return caps;
   }
 
-  async registerDrawing(e: RegistryEntry): Promise<void> {
+  /**
+   * Add a drawing to the work list. Returns a result instead of throwing (a throw across Durable
+   * Object RPC is reported as an uncaught exception). Input that would store a NULL or nonsensical
+   * `delete_at`, which no query could ever match, is refused without storing anything. An id that is
+   * already registered is left untouched, so a re-registration with different values is ignored and
+   * the recorded attempts are kept.
+   */
+  async registerDrawing(e: RegistryEntry): Promise<RegistryWriteResult> {
+    const organizer = typeof e?.organizer === "string" ? normalizeEmail(e.organizer) : "";
+    if (
+      typeof e?.id !== "string" ||
+      e.id.length === 0 ||
+      organizer.length === 0 ||
+      !Number.isInteger(e.createdAt) ||
+      !Number.isInteger(e.deleteAt) ||
+      e.deleteAt < e.createdAt
+    ) {
+      return { ok: false, error: "invalid" };
+    }
     this.ctx.storage.sql.exec(
       "INSERT OR IGNORE INTO drawings (id, name, organizer, created_at, delete_at) VALUES (?, ?, ?, ?, ?)",
       e.id,
-      e.name,
-      e.organizer,
+      typeof e.name === "string" ? e.name : "",
+      organizer,
       e.createdAt,
       e.deleteAt,
     );
+    return { ok: true };
   }
 
-  /** Delete now: the entry becomes due immediately and the next alarm purges it. */
-  async markDueNow(id: string, now: number): Promise<void> {
-    this.ctx.storage.sql.exec("UPDATE drawings SET delete_at = ? WHERE id = ?", now, id);
+  /**
+   * Delete now: the entry becomes due immediately and the next alarm purges it. It never moves
+   * `delete_at` later, so an entry already overdue stays overdue (and visible) and a bad `now` cannot
+   * extend the 90-day rule.
+   */
+  async markDueNow(id: string, now: number): Promise<RegistryWriteResult> {
+    if (!Number.isInteger(now)) return { ok: false, error: "invalid" };
+    this.ctx.storage.sql.exec("UPDATE drawings SET delete_at = MIN(delete_at, ?) WHERE id = ?", now, id);
+    return { ok: true };
   }
 
   /**
