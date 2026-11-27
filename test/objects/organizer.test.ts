@@ -1,0 +1,264 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import { env } from "cloudflare:workers";
+import { runInDurableObject } from "cloudflare:test";
+import { describe, expect, it } from "vitest";
+import { DAY_MS, DEFAULT_CAPS } from "../../src/core/caps";
+import { organizerStub } from "../../src/objects/organizer";
+
+function freshStub() {
+  return organizerStub(env, `${crypto.randomUUID()}@example.com`);
+}
+
+const T0 = Date.UTC(2026, 11, 1, 23, 30, 0);
+const DELETE_AFTER = 7_776_000_000;
+
+function entry(n: number, createdAt: number) {
+  return { id: `drawing-${n}`, name: `Drawing ${n}`, createdAt, deleteAt: createdAt + DELETE_AFTER };
+}
+
+describe("organizerStub", () => {
+  it("keys the object by the normalized email", async () => {
+    const email = `${crypto.randomUUID()}@example.com`;
+    await organizerStub(env, email).setDisplayName("Alex");
+    expect(await organizerStub(env, `  ${email.toUpperCase()} `).getProfile()).toEqual({
+      displayName: "Alex",
+    });
+  });
+
+  it("gives different organizers separate state", async () => {
+    const a = freshStub();
+    const b = freshStub();
+    await a.setDisplayName("Alex");
+    expect(await b.getProfile()).toEqual({ displayName: null });
+  });
+});
+
+describe("display name", () => {
+  it("is null until set, then round-trips trimmed", async () => {
+    const stub = freshStub();
+    expect(await stub.getProfile()).toEqual({ displayName: null });
+    await stub.setDisplayName("  Alex Organizer  ");
+    expect(await stub.getProfile()).toEqual({ displayName: "Alex Organizer" });
+    await stub.setDisplayName("Sam");
+    expect(await stub.getProfile()).toEqual({ displayName: "Sam" });
+  });
+
+  it("accepts 1 and 60 characters", async () => {
+    const stub = freshStub();
+    await stub.setDisplayName("A");
+    expect(await stub.getProfile()).toEqual({ displayName: "A" });
+    await stub.setDisplayName("B".repeat(60));
+    expect(await stub.getProfile()).toEqual({ displayName: "B".repeat(60) });
+  });
+
+  it("refuses an empty, blank or 61-character name and keeps the old one", async () => {
+    const stub = freshStub();
+    await stub.setDisplayName("Alex");
+    const refused = { ok: false, error: "The name must be 1 to 60 characters." };
+    expect(await stub.setDisplayName("")).toEqual(refused);
+    expect(await stub.setDisplayName("   ")).toEqual(refused);
+    expect(await stub.setDisplayName("C".repeat(61))).toEqual(refused);
+    expect(await stub.getProfile()).toEqual({ displayName: "Alex" });
+  });
+
+  it("reports success when the name is stored", async () => {
+    expect(await freshStub().setDisplayName("Alex")).toEqual({ ok: true });
+  });
+});
+
+describe("saved people", () => {
+  it("adds, lists in insertion order, and removes", async () => {
+    const stub = freshStub();
+    expect(await stub.listPeople()).toEqual([]);
+    const a = await stub.addPerson("  Ann  ", "Ann@Example.com");
+    const b = await stub.addPerson("Bob", "bob@example.com");
+    expect(a.ok && b.ok).toBe(true);
+    if (!a.ok || !b.ok) return;
+    expect(await stub.listPeople()).toEqual([
+      { id: a.id, name: "Ann", email: "ann@example.com" },
+      { id: b.id, name: "Bob", email: "bob@example.com" },
+    ]);
+    await stub.removePerson(a.id);
+    expect(await stub.listPeople()).toEqual([{ id: b.id, name: "Bob", email: "bob@example.com" }]);
+  });
+
+  it("refuses a duplicate email that differs only in case or spacing", async () => {
+    const stub = freshStub();
+    await stub.addPerson("Ann", "ann@example.com");
+    expect(await stub.addPerson("Ann Again", "  ANN@Example.COM ")).toEqual({
+      ok: false,
+      error: "This person is already in your list.",
+    });
+    expect(await stub.listPeople()).toHaveLength(1);
+  });
+
+  it("refuses a malformed email and an empty name", async () => {
+    const stub = freshStub();
+    expect(await stub.addPerson("Ann", "not-an-email")).toEqual({
+      ok: false,
+      error: "Enter a valid email address.",
+    });
+    expect(await stub.addPerson("   ", "ann@example.com")).toEqual({
+      ok: false,
+      error: "Enter a name.",
+    });
+    expect(await stub.listPeople()).toEqual([]);
+  });
+
+  it("does not reuse the email slot after a person is removed", async () => {
+    const stub = freshStub();
+    const first = await stub.addPerson("Ann", "ann@example.com");
+    if (!first.ok) throw new Error("setup failed");
+    await stub.removePerson(first.id);
+    const again = await stub.addPerson("Ann", "ann@example.com");
+    expect(again.ok).toBe(true);
+  });
+
+  it("ignores removing an id that does not exist", async () => {
+    const stub = freshStub();
+    await stub.addPerson("Ann", "ann@example.com");
+    await stub.removePerson(9999);
+    expect(await stub.listPeople()).toHaveLength(1);
+  });
+});
+
+describe("drawing index and caps", () => {
+  it("records and lists drawings, newest first, and forgets one", async () => {
+    const stub = freshStub();
+    expect(await stub.reserveDrawing(entry(1, T0), DEFAULT_CAPS)).toEqual({ ok: true });
+    expect(await stub.reserveDrawing(entry(2, T0 + 1000), DEFAULT_CAPS)).toEqual({ ok: true });
+    expect(await stub.listDrawings()).toEqual([entry(2, T0 + 1000), entry(1, T0)]);
+    await stub.forgetDrawing("drawing-2");
+    expect(await stub.listDrawings()).toEqual([entry(1, T0)]);
+  });
+
+  it("refuses the 11th active drawing", async () => {
+    const stub = freshStub();
+    for (let n = 1; n <= 10; n++) {
+      expect(await stub.reserveDrawing(entry(n, T0 + n), DEFAULT_CAPS)).toEqual({ ok: true });
+    }
+    expect(await stub.reserveDrawing(entry(11, T0 + 11), DEFAULT_CAPS)).toEqual({
+      ok: false,
+      error: "active_cap",
+    });
+    expect(await stub.listDrawings()).toHaveLength(10);
+  });
+
+  it("refuses the 11th creation in 24 hours even after one is forgotten", async () => {
+    const stub = freshStub();
+    for (let n = 1; n <= 10; n++) {
+      await stub.reserveDrawing(entry(n, T0 + n), DEFAULT_CAPS);
+    }
+    await stub.forgetDrawing("drawing-1");
+    expect(await stub.reserveDrawing(entry(11, T0 + 11), DEFAULT_CAPS)).toEqual({
+      ok: false,
+      error: "daily_cap",
+    });
+    expect(await stub.listDrawings()).toHaveLength(9);
+  });
+
+  it("allows another creation 24 hours after the first, but not one millisecond earlier", async () => {
+    const stub = freshStub();
+    for (let n = 1; n <= 10; n++) {
+      await stub.reserveDrawing(entry(n, T0 + (n - 1) * 1000), DEFAULT_CAPS);
+    }
+    for (let n = 1; n <= 10; n++) await stub.forgetDrawing(`drawing-${n}`);
+    expect(await stub.reserveDrawing(entry(11, T0 + DAY_MS - 1), DEFAULT_CAPS)).toEqual({
+      ok: false,
+      error: "daily_cap",
+    });
+    expect(await stub.reserveDrawing(entry(11, T0 + DAY_MS), DEFAULT_CAPS)).toEqual({ ok: true });
+  });
+
+  it("uses the caps it is given", async () => {
+    const stub = freshStub();
+    const caps = { ...DEFAULT_CAPS, maxActiveDrawings: 1, maxDrawingsPerDay: 5 };
+    expect(await stub.reserveDrawing(entry(1, T0), caps)).toEqual({ ok: true });
+    expect(await stub.reserveDrawing(entry(2, T0 + 1), caps)).toEqual({
+      ok: false,
+      error: "active_cap",
+    });
+  });
+
+  it("does not count a drawing already past its delete_at as active", async () => {
+    const stub = freshStub();
+    const caps = { ...DEFAULT_CAPS, maxActiveDrawings: 1 };
+    const old = { id: "old", name: "Old", createdAt: T0 - 2 * DAY_MS, deleteAt: T0 - DAY_MS };
+    expect(await stub.reserveDrawing(old, caps)).toEqual({ ok: true });
+    expect(await stub.reserveDrawing(entry(1, T0), caps)).toEqual({ ok: true });
+  });
+
+  it("two concurrent reservations at the cap grant exactly one", async () => {
+    const stub = freshStub();
+    const caps = { ...DEFAULT_CAPS, maxActiveDrawings: 1 };
+    const first = stub.reserveDrawing(entry(1, T0), caps);
+    const second = stub.reserveDrawing(entry(2, T0), caps);
+    const results = await Promise.all([first, second]);
+    expect(results.filter((r) => r.ok)).toHaveLength(1);
+    expect(await stub.listDrawings()).toHaveLength(1);
+  });
+
+  it("deletes usage rows older than 24 hours in the same step that reads them", async () => {
+    const stub = freshStub();
+    await stub.reserveDrawing(entry(1, T0), DEFAULT_CAPS);
+    await stub.reserveDrawing(entry(2, T0 + DAY_MS), DEFAULT_CAPS);
+    const rows = await runInDurableObject(stub, (_instance, state) =>
+      state.storage.sql.exec("SELECT at FROM usage WHERE kind = 'drawing' ORDER BY at").toArray(),
+    );
+    expect(rows).toEqual([{ at: T0 + DAY_MS }]);
+  });
+});
+
+describe("reserveEmails", () => {
+  it("grants up to the cap and then refuses", async () => {
+    const stub = freshStub();
+    expect(await stub.reserveEmails(300, T0, 300)).toBe(true);
+    expect(await stub.reserveEmails(1, T0 + 1, 300)).toBe(false);
+  });
+
+  it("refuses 301 against a cap of 300 and leaves the count unchanged", async () => {
+    const stub = freshStub();
+    expect(await stub.reserveEmails(301, T0, 300)).toBe(false);
+    expect(await stub.reserveEmails(300, T0, 300)).toBe(true);
+  });
+
+  it("is all or nothing: a refused request records nothing", async () => {
+    const stub = freshStub();
+    expect(await stub.reserveEmails(200, T0, 300)).toBe(true);
+    expect(await stub.reserveEmails(150, T0 + 1, 300)).toBe(false);
+    expect(await stub.reserveEmails(100, T0 + 2, 300)).toBe(true);
+    expect(await stub.reserveEmails(1, T0 + 3, 300)).toBe(false);
+  });
+
+  it("uses a rolling window: 300 sent at 23:30 UTC still block at 00:30 UTC next day", async () => {
+    const stub = freshStub();
+    const at2330 = Date.UTC(2026, 11, 1, 23, 30, 0);
+    const at0030 = Date.UTC(2026, 11, 2, 0, 30, 0);
+    expect(await stub.reserveEmails(300, at2330, 300)).toBe(true);
+    expect(await stub.reserveEmails(1, at0030, 300)).toBe(false);
+    expect(await stub.reserveEmails(1, at2330 + DAY_MS - 1, 300)).toBe(false);
+    expect(await stub.reserveEmails(1, at2330 + DAY_MS, 300)).toBe(true);
+  });
+
+  it("two concurrent reservations of 200 against a cap of 300 grant exactly one", async () => {
+    const stub = freshStub();
+    const first = stub.reserveEmails(200, T0, 300);
+    const second = stub.reserveEmails(200, T0, 300);
+    const results = await Promise.all([first, second]);
+    expect(results.filter(Boolean)).toHaveLength(1);
+  });
+
+  it("refuses a negative or fractional count and treats zero as free", async () => {
+    const stub = freshStub();
+    expect(await stub.reserveEmails(-1, T0, 300)).toBe(false);
+    expect(await stub.reserveEmails(1.5, T0, 300)).toBe(false);
+    expect(await stub.reserveEmails(0, T0, 300)).toBe(true);
+    expect(await stub.reserveEmails(300, T0, 300)).toBe(true);
+  });
+
+  it("keeps email and drawing usage separate", async () => {
+    const stub = freshStub();
+    expect(await stub.reserveEmails(300, T0, 300)).toBe(true);
+    expect(await stub.reserveDrawing(entry(1, T0), DEFAULT_CAPS)).toEqual({ ok: true });
+  });
+});

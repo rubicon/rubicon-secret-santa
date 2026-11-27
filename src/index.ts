@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { DurableObject } from "cloudflare:workers";
 
+export { Organizer } from "./objects/organizer";
+
 export class Drawing extends DurableObject<Env> {}
-export class Organizer extends DurableObject<Env> {}
 export class Registry extends DurableObject<Env> {}
 
 export default {
