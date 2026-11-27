@@ -318,20 +318,34 @@ describe("renderEmail token handling", () => {
 
 describe("renderLayout", () => {
   it("wraps paragraphs in a table layout with the escaped app name", () => {
-    const html = renderLayout("A&B", ["one"]);
+    const html = renderLayout("A&B", [["one"]]);
     expect(html).toContain("<table");
     expect(html).toContain("A&amp;B");
   });
 
-  it("renders an https link as an anchor and escapes it", () => {
-    const html = renderLayout("App", ["x"], { href: "https://santa.example.com/?a=1&b=2", label: "Open <it>" });
+  it("escapes script markup in a text run", () => {
+    const html = renderLayout("App", [["hi <script>alert(1)</script>"]]);
+    expect(html).toContain("&lt;script&gt;");
+    expect(html).not.toContain("<script");
+  });
+
+  it("escapes script markup in a link label and href", () => {
+    const html = renderLayout("App", [
+      [{ href: "https://santa.example.com/?a=1&b=2", label: "<script>alert(1)</script>" }],
+    ]);
     expect(html).toContain('href="https://santa.example.com/?a=1&amp;b=2"');
-    expect(html).toContain("Open &lt;it&gt;");
+    expect(html).toContain("&lt;script&gt;");
+    expect(html).not.toContain("<script");
   });
 
   it("renders a non-https link as plain escaped text", () => {
-    const html = renderLayout("App", ["x"], { href: "javascript:alert(1)", label: "Go" });
+    const html = renderLayout("App", [[{ href: "javascript:alert(1)", label: "Go <b>" }]]);
     expect(html).not.toContain("<a ");
-    expect(html).not.toContain("javascript:alert(1)\"");
+    expect(html).not.toContain("javascript:");
+    expect(html).toContain("Go &lt;b&gt;");
+  });
+
+  it("turns a newline in a text run into a line break", () => {
+    expect(renderLayout("App", [["a\nb"]])).toContain("a<br>b");
   });
 });

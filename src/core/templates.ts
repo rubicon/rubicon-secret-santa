@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { escapeHtml, isHttpsLink, renderLayout } from "./email-layout";
+import { isHttpsLink, renderLayout, type LayoutParagraph } from "./email-layout";
 
 export type TemplateKind = "santa" | "draw_private" | "all_sent";
 
@@ -135,35 +135,31 @@ export function renderEmail(
     .split(/\n[ \t]*\n/)
     .map((paragraph) => {
       const textLines: string[] = [];
-      const htmlLines: string[] = [];
+      const runs: LayoutParagraph = [];
       for (const line of paragraph.split("\n")) {
         const segs = segments(line, (n) => allowed.has(n));
         const tokens = segs.filter((s): s is { token: string } => "token" in s);
         if (tokens.length === 1 && isBlank(values[tokens[0]!.token])) continue;
+        if (textLines.length > 0) runs.push("\n");
         textLines.push(
           segs.map((s) => ("literal" in s ? s.literal : (values[s.token] ?? ""))).join(""),
         );
-        htmlLines.push(
-          segs
-            .map((s) => {
-              if ("literal" in s) return escapeHtml(s.literal);
-              const value = values[s.token] ?? "";
-              if (s.token === "match_link" && isHttpsLink(value)) {
-                const href = escapeHtml(value);
-                return `<a href="${href}" style="color:#b3202a;">${href}</a>`;
-              }
-              return escapeHtml(value);
-            })
-            .join(""),
-        );
+        for (const s of segs) {
+          if ("literal" in s) runs.push(s.literal);
+          else {
+            const value = values[s.token] ?? "";
+            if (s.token === "match_link" && isHttpsLink(value)) runs.push({ href: value, label: value });
+            else runs.push(value);
+          }
+        }
       }
-      return { text: textLines.join("\n"), html: htmlLines.join("<br>") };
+      return { text: textLines.join("\n"), runs };
     })
-    .filter((p) => p.text !== "" || p.html !== "");
+    .filter((p) => p.text !== "");
 
   return {
     subject,
     text: paragraphs.map((p) => p.text).join("\n\n"),
-    html: renderLayout(appName, paragraphs.map((p) => p.html)),
+    html: renderLayout(appName, paragraphs.map((p) => p.runs)),
   };
 }
