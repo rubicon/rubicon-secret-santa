@@ -50,58 +50,111 @@ export function validateDraft(draft: DrawingDraft, maxParticipants: number): Val
   const add = (field: string, message: string) => errors.push({ field, message });
   const cap = Math.min(maxParticipants, HARD_MAX_PARTICIPANTS);
 
-  const name = draft.name.trim();
-  if (name.length === 0) add("name", "Give the drawing a name.");
-  else if (name.length > MAX_NAME_LENGTH) {
-    add("name", `The name can be at most ${MAX_NAME_LENGTH} characters.`);
+  // Callers may pass unparsed JSON, so every field is checked at runtime and nothing here throws.
+  if (typeof draft !== "object" || draft === null) {
+    add("draft", "The drawing must be an object.");
+    return errors;
   }
 
-  if (draft.budget !== null && draft.budget.length > MAX_BUDGET_LENGTH) {
-    add("budget", `The budget can be at most ${MAX_BUDGET_LENGTH} characters.`);
+  if (typeof draft.name !== "string") add("name", "Give the drawing a name.");
+  else {
+    const name = draft.name.trim();
+    if (name.length === 0) add("name", "Give the drawing a name.");
+    else if (name.length > MAX_NAME_LENGTH) {
+      add("name", `The name can be at most ${MAX_NAME_LENGTH} characters.`);
+    }
   }
 
-  if (draft.exchangeDate !== null && !isRealDate(draft.exchangeDate)) {
-    add("exchangeDate", "The exchange date must be a real date in YYYY-MM-DD form.");
+  if (draft.budget !== null) {
+    if (typeof draft.budget !== "string") add("budget", "The budget must be text.");
+    else if (draft.budget.length > MAX_BUDGET_LENGTH) {
+      add("budget", `The budget can be at most ${MAX_BUDGET_LENGTH} characters.`);
+    }
+  }
+
+  if (draft.exchangeDate !== null) {
+    if (typeof draft.exchangeDate !== "string" || !isRealDate(draft.exchangeDate)) {
+      add("exchangeDate", "The exchange date must be a real date in YYYY-MM-DD form.");
+    }
   }
 
   if (draft.mode !== "private") add("mode", "Only Private mode is available.");
 
-  const people = draft.participants;
-  const minimum = draft.allowMutual ? 2 : 3;
-  if (people.length < minimum) {
-    add("participants", `A drawing needs at least ${minimum} participants.`);
-  } else if (people.length > cap) {
-    add("participants", `A drawing can have at most ${cap} participants.`);
+  if (typeof draft.allowMutual !== "boolean") {
+    add("allowMutual", "The pairs setting must be true or false.");
   }
 
-  const emails = new Set<string>();
-  const identities = new Set<string>();
-  people.forEach((p, i) => {
-    const email = normalizeEmail(p.email);
-    if (!isWellFormedEmail(email)) {
-      add(`participants[${i}].email`, "Enter a valid email address.");
-    } else if (emails.has(email)) {
-      add(`participants[${i}].email`, "This email address is already in the drawing.");
-    } else {
-      emails.add(email);
+  const people: unknown = draft.participants;
+  let count: number | null = null;
+  if (!Array.isArray(people)) {
+    add("participants", "Participants must be a list.");
+  } else {
+    count = people.length;
+    const minimum = draft.allowMutual === false ? 3 : 2;
+    if (count < minimum) {
+      add("participants", `A drawing needs at least ${minimum} participants.`);
+    } else if (count > cap) {
+      add("participants", `A drawing can have at most ${cap} participants.`);
     }
 
-    const identity = displayIdentity(p);
-    if (identities.has(identity)) {
-      add(`participants[${i}].label`, "Two participants share a name; give this one a distinguishing label.");
-    } else {
-      identities.add(identity);
-    }
-  });
+    const emails = new Set<string>();
+    const identities = new Set<string>();
+    people.forEach((p: unknown, i: number) => {
+      if (typeof p !== "object" || p === null) {
+        add(`participants[${i}]`, "Each participant needs a name and an email address.");
+        return;
+      }
+      const { name, label, email } = p as Record<string, unknown>;
 
-  draft.exclusions.forEach(([a, b], k) => {
-    const valid = (x: number) => Number.isInteger(x) && x >= 0 && x < people.length;
-    if (!valid(a) || !valid(b)) {
-      add(`exclusions[${k}]`, "An exclusion must name participants in this drawing.");
-    } else if (a === b) {
-      add(`exclusions[${k}]`, "A participant cannot be excluded from themselves.");
-    }
-  });
+      if (typeof email !== "string") {
+        add(`participants[${i}].email`, "Enter a valid email address.");
+      } else {
+        const normalized = normalizeEmail(email);
+        if (!isWellFormedEmail(normalized)) {
+          add(`participants[${i}].email`, "Enter a valid email address.");
+        } else if (emails.has(normalized)) {
+          add(`participants[${i}].email`, "This email address is already in the drawing.");
+        } else {
+          emails.add(normalized);
+        }
+      }
+
+      const nameOk = typeof name === "string";
+      if (!nameOk) add(`participants[${i}].name`, "Enter a name.");
+      const labelOk = label === null || label === undefined || typeof label === "string";
+      if (!labelOk) add(`participants[${i}].label`, "The label must be text.");
+      if (nameOk && labelOk) {
+        const identity = displayIdentity({ name, label: (label as string | null | undefined) ?? null });
+        if (identities.has(identity)) {
+          add(
+            `participants[${i}].label`,
+            "Two participants share a name; give this one a distinguishing label.",
+          );
+        } else {
+          identities.add(identity);
+        }
+      }
+    });
+  }
+
+  if (!Array.isArray(draft.exclusions)) {
+    add("exclusions", "Exclusions must be a list.");
+  } else {
+    (draft.exclusions as unknown[]).forEach((entry, k) => {
+      if (!Array.isArray(entry) || entry.length !== 2) {
+        add(`exclusions[${k}]`, "An exclusion must name two participants.");
+        return;
+      }
+      const [a, b] = entry as unknown[];
+      const valid = (x: unknown) =>
+        typeof x === "number" && Number.isInteger(x) && x >= 0 && (count === null || x < count);
+      if (!valid(a) || !valid(b)) {
+        add(`exclusions[${k}]`, "An exclusion must name participants in this drawing.");
+      } else if (a === b) {
+        add(`exclusions[${k}]`, "A participant cannot be excluded from themselves.");
+      }
+    });
+  }
 
   return errors;
 }

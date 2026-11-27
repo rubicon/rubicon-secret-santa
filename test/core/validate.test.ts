@@ -167,4 +167,69 @@ describe("validateDraft", () => {
     expect(fields(draft({ participants: many(101) }), 500)).toEqual(["participants"]);
     expect(fields(draft({ participants: many(100) }), 500)).toEqual([]);
   });
+
+  describe("non-conforming shapes", () => {
+    const bad = (patch: Record<string, unknown>) =>
+      ({ ...draft(), ...patch }) as unknown as DrawingDraft;
+    const run = (d: DrawingDraft) => {
+      let out: string[] = [];
+      expect(() => {
+        out = fields(d);
+      }).not.toThrow();
+      return out;
+    };
+
+    it("reports a non-string name", () => {
+      expect(run(bad({ name: 42 }))).toEqual(["name"]);
+      expect(run(bad({ name: null }))).toEqual(["name"]);
+    });
+    it("reports a non-string budget and exchangeDate", () => {
+      expect(run(bad({ budget: 20 }))).toEqual(["budget"]);
+      expect(run(bad({ exchangeDate: 20261225 }))).toEqual(["exchangeDate"]);
+    });
+    it("reports a non-boolean allowMutual", () => {
+      expect(run(bad({ allowMutual: "yes" }))).toEqual(["allowMutual"]);
+    });
+    it("reports participants that is not an array", () => {
+      expect(run(bad({ participants: "ann" }))).toEqual(["participants"]);
+      expect(run(bad({ participants: null }))).toEqual(["participants"]);
+    });
+    it("reports a participant with a bad shape at its index", () => {
+      const people = [
+        { name: "Ann", label: null, email: "ann@example.com" },
+        { name: "Bob", label: null, email: null },
+        { name: 7, label: null, email: "cy@example.com" },
+        null,
+      ];
+      expect(run(bad({ participants: people }))).toEqual([
+        "participants[1].email",
+        "participants[2].name",
+        "participants[3]",
+      ]);
+      const label = [
+        { name: "Ann", label: 5, email: "ann@example.com" },
+        { name: "Bob", label: null, email: 12 },
+        { name: "Cy", label: null, email: "cy@example.com" },
+      ];
+      expect(run(bad({ participants: label }))).toEqual([
+        "participants[0].label",
+        "participants[1].email",
+      ]);
+    });
+    it("reports exclusions that is not an array", () => {
+      expect(run(bad({ exclusions: "0-1" }))).toEqual(["exclusions"]);
+    });
+    it("reports a malformed exclusions entry at its index", () => {
+      expect(run(bad({ exclusions: [null, [0, 1], "ab", [0], [0, "1"]] }))).toEqual([
+        "exclusions[0]",
+        "exclusions[2]",
+        "exclusions[3]",
+        "exclusions[4]",
+      ]);
+    });
+    it("does not throw when the draft itself is not an object", () => {
+      expect(() => validateDraft(null as unknown as DrawingDraft, 50)).not.toThrow();
+      expect(validateDraft(null as unknown as DrawingDraft, 50).length).toBeGreaterThan(0);
+    });
+  });
 });
