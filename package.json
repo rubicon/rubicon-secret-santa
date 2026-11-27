@@ -6,7 +6,7 @@
   "type": "module",
   "scripts": {
     "test": "vitest run",
-    "types": "wrangler types -c wrangler.template.jsonc",
+    "types": "wrangler types -c wrangler.template.jsonc --strict-vars=false --env-file .dev.vars.example",
     "typecheck": "tsc --noEmit -p . && tsc --noEmit -p test"
   },
   "devDependencies": {

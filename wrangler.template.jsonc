@@ -36,7 +36,7 @@
     "APP_NAME": "Secret Santa",
     "APP_ORIGIN": "https://santa.example.com",
     "SENDER": "santa@mail.example.com",
-    "ORGANIZERS": "organizer@example.com",
+    "ORGANIZERS": "organizer@example.com,admin@example.com",
     "ADMINS": "admin@example.com",
     "ACCESS_TEAM_DOMAIN": "example.cloudflareaccess.com",
     "ACCESS_AUD": "test-aud"
