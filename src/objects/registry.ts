@@ -23,6 +23,8 @@ export interface OverdueEntry {
 
 export type RegistryWriteResult = { ok: true } | { ok: false; error: "invalid" };
 
+export type ConfirmDeletedResult = { ok: true } | { ok: false; error: "failed" };
+
 /** True for a non-negative integer; false for NaN, null, fractions, negatives and non-numbers. */
 function isValidCap(value: unknown): value is number {
   return Number.isInteger(value) && (value as number) >= 0;
@@ -123,15 +125,23 @@ export class Registry extends DurableObject<Env> {
 
   /**
    * Called once the Drawing object's storage is empty: remove the organizer's index entry, then the
-   * registry entry. The registry entry goes last, so a failure here leaves it on the work list.
+   * registry entry. The registry entry goes last, so a failure here leaves it on the work list. An
+   * id with no entry is already confirmed. A failure is returned rather than thrown, because a
+   * throw across Durable Object RPC is reported as an uncaught exception even when the caller (the
+   * Drawing object, which retries) catches it.
    */
-  async confirmDeleted(id: string): Promise<void> {
-    const rows = this.ctx.storage.sql
-      .exec<{ organizer: string }>("SELECT organizer FROM drawings WHERE id = ?", id)
-      .toArray();
-    if (rows.length === 0) return;
-    await organizerStub(this.env, rows[0]!.organizer).forgetDrawing(id);
-    this.ctx.storage.sql.exec("DELETE FROM drawings WHERE id = ?", id);
+  async confirmDeleted(id: string): Promise<ConfirmDeletedResult> {
+    try {
+      const rows = this.ctx.storage.sql
+        .exec<{ organizer: string }>("SELECT organizer FROM drawings WHERE id = ?", id)
+        .toArray();
+      if (rows.length === 0) return { ok: true };
+      await organizerStub(this.env, rows[0]!.organizer).forgetDrawing(id);
+      this.ctx.storage.sql.exec("DELETE FROM drawings WHERE id = ?", id);
+      return { ok: true };
+    } catch {
+      return { ok: false, error: "failed" };
+    }
   }
 
   /**
@@ -154,6 +164,7 @@ export class Registry extends DurableObject<Env> {
           const stub = drawingStub(this.env, id);
           if (stub === null) continue;
           if ((await stub.purge()) !== "empty") continue;
+          // A failed confirmation leaves the entry on the work list for the next alarm.
           await this.confirmDeleted(id);
         } catch {
           // The entry stays on the work list with its attempt recorded; the next alarm retries it.

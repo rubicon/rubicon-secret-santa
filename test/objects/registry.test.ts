@@ -189,10 +189,27 @@ describe("registerDrawing, markDueNow and confirmDeleted", () => {
     expect(await registryRows(stub)).toEqual([]);
   });
 
-  it("confirmDeleted on an unknown id does nothing", async () => {
+  it("confirmDeleted on an unknown id does nothing and reports ok", async () => {
     const stub = freshRegistry();
-    await stub.confirmDeleted(newDrawingId());
+    expect(await stub.confirmDeleted(newDrawingId())).toEqual({ ok: true });
     expect(await registryRows(stub)).toEqual([]);
+  });
+
+  it("confirmDeleted reports ok once both entries are removed", async () => {
+    const stub = freshRegistry();
+    const id = newDrawingId();
+    await stub.registerDrawing(entry(id, organizerEmail(), Date.now() + DAY_MS));
+    expect(await stub.confirmDeleted(id)).toEqual({ ok: true });
+    expect(await registryRows(stub)).toEqual([]);
+  });
+
+  it("confirmDeleted reports a failure instead of throwing and keeps the entry", async () => {
+    const stub = freshRegistry();
+    const id = newDrawingId();
+    await stub.registerDrawing(entry(id, organizerEmail(), Date.now() + DAY_MS));
+    await breakOrganizer(stub, id);
+    expect(await stub.confirmDeleted(id)).toEqual({ ok: false, error: "failed" });
+    expect(await registryRows(stub)).toHaveLength(1);
   });
 });
 
