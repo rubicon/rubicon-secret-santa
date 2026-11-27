@@ -54,6 +54,16 @@ export type DrawNamesResult =
   | { kind: "busy" }
   | { kind: "not_found" };
 
+export type MatchResult =
+  | { kind: "match"; drawingName: string; exchangeDate: string | null; budget: string | null; recipientName: string }
+  | { kind: "not_found" };
+
+export type SelfResendResult = { kind: "queued" } | { kind: "limited" } | { kind: "not_found" };
+
+export type ResendTarget = { participant: number } | "failed_or_uncertain";
+
+export type OrganizerResendResult = { kind: "queued"; count: number } | { kind: "not_found" } | { kind: "limited" };
+
 export type Delivery = "not_sent" | "sending" | "sent" | "failed" | "uncertain";
 
 /** What an organizer sees. There is deliberately no field that could carry the assignment. */
@@ -98,7 +108,18 @@ const SCHEMA = [
   "CREATE TABLE IF NOT EXISTS assignment (giver INTEGER PRIMARY KEY REFERENCES participants(id), recipient INTEGER REFERENCES participants(id))",
   "CREATE TABLE IF NOT EXISTS sends (id INTEGER PRIMARY KEY, kind TEXT CHECK (kind IN ('santa', 'draw_private', 'all_sent')), participant INTEGER, version INTEGER, state TEXT, code TEXT, attempts INTEGER DEFAULT 0, next_at INTEGER, token TEXT)",
   "CREATE TABLE IF NOT EXISTS links (id INTEGER PRIMARY KEY, participant INTEGER REFERENCES participants(id), hash TEXT UNIQUE, state TEXT CHECK (state IN ('live', 'pending')), send_id INTEGER)",
+  "CREATE TABLE IF NOT EXISTS resend_log (participant INTEGER, at INTEGER)",
 ];
+
+/**
+ * Each participant's latest Santa record of one version (bound twice to that version). Status and
+ * counts read only this row, so a resend replaces a person's earlier result instead of adding to it.
+ */
+const LATEST_SANTA =
+  "kind = 'santa' AND version = ? AND id = (SELECT MAX(t.id) FROM sends t WHERE t.kind = 'santa' AND t.version = ? AND t.participant = sends.participant)";
+
+/** A stored token hash: SHA-256 as lowercase hex. */
+const HASH_PATTERN = /^[0-9a-f]{64}$/;
 
 function isCaller(caller: unknown): caller is Caller {
   return (
@@ -118,6 +139,20 @@ function isValidInit(init: CreateInit): boolean {
   const cap = init.caps?.maxParticipants;
   if (!Number.isInteger(cap) || cap < 0) return false;
   return validateDraft(init.draft, cap).length === 0;
+}
+
+/** The name a participant is shown by; the label tells apart two people with the same name (spec 9). */
+function displayName(name: string, label: string | null): string {
+  return label === null ? name : `${name} (${label})`;
+}
+
+function isValidTarget(target: unknown): target is ResendTarget {
+  if (target === "failed_or_uncertain") return true;
+  return (
+    typeof target === "object" &&
+    target !== null &&
+    Number.isInteger((target as { participant?: unknown }).participant)
+  );
 }
 
 function deliveryOf(state: string | undefined): Delivery {
@@ -358,6 +393,129 @@ export class Drawing extends DurableObject<Env> {
       participants,
       organizerEmails,
     };
+  }
+
+  /**
+   * The match page (spec section 8). A `live` or `pending` link's hash gives the drawing details and
+   * that participant's recipient, and nothing else. An unknown hash, a removed link, malformed
+   * input and any request past `delete_at` all get the identical not_found.
+   */
+  async lookupMatch(tokenHash: string): Promise<MatchResult> {
+    if (await this.expireIfDue(Date.now())) return { kind: "not_found" };
+    if (typeof tokenHash !== "string" || !HASH_PATTERN.test(tokenHash)) return { kind: "not_found" };
+    const meta = this.readMeta();
+    if (meta === null || meta.drawn !== 1) return { kind: "not_found" };
+    const recipient = this.ctx.storage.sql
+      .exec<{ name: string; label: string | null }>(
+        "SELECT p.name, p.label FROM links l JOIN assignment a ON a.giver = l.participant JOIN participants p ON p.id = a.recipient WHERE l.hash = ? AND l.state IN ('live', 'pending')",
+        tokenHash,
+      )
+      .toArray()[0];
+    if (recipient === undefined) return { kind: "not_found" };
+    return {
+      kind: "match",
+      drawingName: meta.name,
+      exchangeDate: meta.exchange_date,
+      budget: meta.budget,
+      recipientName: displayName(recipient.name, recipient.label),
+    };
+  }
+
+  /**
+   * "Email this to me again" (spec section 8): the link's own participant, to the stored address,
+   * with a fresh link. The caps (rolling 24 hours, per participant and per drawing) are checked
+   * and the request appended to `resend_log` in one synchronous transaction, with rows older than
+   * the window pruned in the same write, and before anything is queued. Every accepted request is
+   * logged, including one that coalesces onto an email already queued. The record is queued with
+   * `next_at` set, which marks it as not to be reserved against the organizer email cap: it is
+   * participant-triggered.
+   */
+  async selfResend(tokenHash: string, now: number): Promise<SelfResendResult> {
+    if (await this.expireIfDue(Date.now())) return { kind: "not_found" };
+    if (typeof tokenHash !== "string" || !HASH_PATTERN.test(tokenHash) || !Number.isInteger(now)) {
+      return { kind: "not_found" };
+    }
+    const meta = this.readMeta();
+    if (meta === null || meta.drawn !== 1) return { kind: "not_found" };
+    // Hashing is asynchronous, so the fresh link is made before the transaction.
+    const token = generateToken();
+    const hash = await hashToken(token);
+
+    const result = this.ctx.storage.transactionSync((): SelfResendResult => {
+      const m = this.readMeta();
+      if (m === null || m.drawn !== 1) return { kind: "not_found" };
+      const sql = this.ctx.storage.sql;
+      const link = sql
+        .exec<{ participant: number }>(
+          "SELECT participant FROM links WHERE hash = ? AND state IN ('live', 'pending')",
+          tokenHash,
+        )
+        .toArray()[0];
+      if (link === undefined) return { kind: "not_found" };
+      if (!resendAllowed(m)) return { kind: "limited" };
+      const caps = this.selfResendCaps();
+      if (caps === null) return { kind: "limited" };
+
+      // The window is withinWindow's: after now - DAY_MS, and not in the future.
+      sql.exec("DELETE FROM resend_log WHERE at <= ?", now - DAY_MS);
+      const used = (participant: number | null): number =>
+        sql
+          .exec<{ n: number }>(
+            "SELECT COUNT(*) AS n FROM resend_log WHERE at > ? AND at <= ? AND (? IS NULL OR participant = ?)",
+            now - DAY_MS,
+            now,
+            participant,
+            participant,
+          )
+          .one().n;
+      const people = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM participants").one().n;
+      if (used(link.participant) + 1 > caps.perParticipant || used(null) + 1 > caps.perDrawingFactor * people) {
+        return { kind: "limited" };
+      }
+      sql.exec("INSERT INTO resend_log (participant, at) VALUES (?, ?)", link.participant, now);
+      this.queueResend(m.version, link.participant, token, hash, now);
+      return { kind: "queued" };
+    });
+    if (result.kind === "queued") await this.armSendAlarm();
+    return result;
+  }
+
+  /**
+   * Resend without redraw (spec section 9), to one participant or to every participant whose
+   * latest Santa email is `failed` or `unknown`. Reuses the stored assignment with a fresh link.
+   * Records are queued with `next_at` NULL, so the alarm reserves each once against the organizer
+   * email cap; a refusal there fails the record with E_ORGANIZER_DAILY_CAP and keeps the old link.
+   * `count` is the number of participants whose email is now queued or already in flight.
+   * `limited` only while another operation (an edit) holds the flag.
+   */
+  async organizerResend(caller: Caller, target: ResendTarget): Promise<OrganizerResendResult> {
+    if (await this.expireIfDue(Date.now())) return { kind: "not_found" };
+    const meta = this.readMeta();
+    if (meta === null || !this.authorized(caller, meta) || meta.drawn !== 1) return { kind: "not_found" };
+    if (!isValidTarget(target)) return { kind: "not_found" };
+    const everyone = target === "failed_or_uncertain";
+    const candidates = this.participantIds().filter((id) => everyone || id === target.participant);
+    if (candidates.length === 0) return { kind: "not_found" };
+    const tokens = candidates.map(() => generateToken());
+    const hashes = await Promise.all(tokens.map((t) => hashToken(t)));
+
+    const result = this.ctx.storage.transactionSync((): OrganizerResendResult => {
+      const m = this.readMeta();
+      if (m === null || m.drawn !== 1) return { kind: "not_found" };
+      if (!resendAllowed(m)) return { kind: "limited" };
+      let count = 0;
+      candidates.forEach((id, i) => {
+        if (everyone) {
+          const state = this.latestSanta(m.version, id)?.state;
+          if (state !== "failed" && state !== "unknown") return;
+        }
+        this.queueResend(m.version, id, tokens[i]!, hashes[i]!, null);
+        count += 1;
+      });
+      return { kind: "queued", count };
+    });
+    if (result.kind === "queued" && result.count > 0) await this.armSendAlarm();
+    return result;
   }
 
   /**
@@ -665,7 +823,8 @@ export class Drawing extends DurableObject<Env> {
       const v = meta.version;
       const santa = sql
         .exec<{ total: number; sent: number }>(
-          "SELECT COUNT(*) AS total, COALESCE(SUM(state = 'sent'), 0) AS sent FROM sends WHERE kind = 'santa' AND version = ?",
+          `SELECT COUNT(*) AS total, COALESCE(SUM(state = 'sent'), 0) AS sent FROM sends WHERE ${LATEST_SANTA}`,
+          v,
           v,
         )
         .one();
@@ -682,6 +841,85 @@ export class Drawing extends DurableObject<Env> {
       if (!exists("draw_private")) queue("draw_private");
       if (santa.sent === santa.total && !exists("all_sent")) queue("all_sent");
     });
+  }
+
+  /** The participant's latest Santa record of a version, if any. */
+  private latestSanta(version: number, participant: number): { id: number; state: string } | undefined {
+    return this.ctx.storage.sql
+      .exec<{ id: number; state: string }>(
+        "SELECT id, state FROM sends WHERE kind = 'santa' AND version = ? AND participant = ? ORDER BY id DESC LIMIT 1",
+        version,
+        participant,
+      )
+      .toArray()[0];
+  }
+
+  /**
+   * Queue one resend for a participant. Must run inside a synchronous transaction. Coalescing keys
+   * on the participant's latest Santa record of the current version (R), not on link state,
+   * because a first-draw link is `live` before its email is sent:
+   *
+   * - R `sending`: nothing is created; the email in flight carries a working link.
+   * - R `pending` with a `pending` link (an unsent resend): its token and link hash are replaced in
+   *   place. Keeping the record keeps its retry backoff and its organizer-cap reservation marker,
+   *   so one email is counted once.
+   * - R `pending` with a `live` link (an unsent first-draw email): nothing is created. Its token
+   *   has never left the object (a retry follows only an error that rules out acceptance), and
+   *   there is no older link to protect, so the email it will send carries a working link.
+   * - R `sent`, `failed` or `unknown`: the participant's `pending` link is replaced by a new
+   *   `pending` link and record. An `unknown` email may have arrived: when it carries the
+   *   participant's only remaining link, that link is kept, as `live`, instead of being dropped.
+   *
+   * So a participant never has more than one `live` and one `pending` link, nor more than one
+   * open record.
+   */
+  private queueResend(version: number, participant: number, token: string, hash: string, nextAt: number | null): void {
+    const sql = this.ctx.storage.sql;
+    const latest = this.latestSanta(version, participant);
+    if (latest?.state === "sending") return;
+    if (latest?.state === "pending") {
+      const link = sql
+        .exec<{ id: number; state: string }>("SELECT id, state FROM links WHERE send_id = ?", latest.id)
+        .toArray()[0];
+      if (link?.state === "pending") {
+        sql.exec("UPDATE sends SET token = ? WHERE id = ?", token, latest.id);
+        sql.exec("UPDATE links SET hash = ? WHERE id = ?", hash, link.id);
+      }
+      return;
+    }
+    const hasLive =
+      sql.exec("SELECT 1 FROM links WHERE participant = ? AND state = 'live' LIMIT 1", participant).toArray().length > 0;
+    if (!hasLive) {
+      sql.exec(
+        "UPDATE links SET state = 'live' WHERE id = (SELECT MAX(id) FROM links WHERE participant = ? AND state = 'pending')",
+        participant,
+      );
+    }
+    sql.exec("DELETE FROM links WHERE participant = ? AND state = 'pending'", participant);
+    const sendId = sql
+      .exec<{ id: number }>(
+        "INSERT INTO sends (kind, participant, version, state, next_at, token) VALUES ('santa', ?, ?, 'pending', ?, ?) RETURNING id",
+        participant,
+        version,
+        nextAt,
+        token,
+      )
+      .one().id;
+    sql.exec("INSERT INTO links (participant, hash, state, send_id) VALUES (?, ?, 'pending', ?)", participant, hash, sendId);
+  }
+
+  /** The stored self-resend caps, or null when they are missing or not clean integers (fail closed). */
+  private selfResendCaps(): { perParticipant: number; perDrawingFactor: number } | null {
+    try {
+      const { caps } = this.ctx.storage.sql.exec<{ caps: string }>("SELECT caps FROM meta LIMIT 1").one();
+      const parsed = JSON.parse(caps) as Partial<Caps> | null;
+      const perParticipant = parsed?.maxSelfResendPerParticipantPerDay;
+      const perDrawingFactor = parsed?.selfResendPerDrawingFactor;
+      if (!isCount(perParticipant) || !isCount(perDrawingFactor)) return null;
+      return { perParticipant, perDrawingFactor };
+    } catch {
+      return null;
+    }
   }
 
   /** Synchronous: the subject and both bodies from the templates, for one send record. */
@@ -730,8 +968,7 @@ export class Drawing extends DurableObject<Env> {
         {
           ...common,
           participant_name: giver.name,
-          // The label tells apart two people with the same name (spec section 9).
-          recipient_name: recipient.label === null ? recipient.name : `${recipient.name} (${recipient.label})`,
+          recipient_name: displayName(recipient.name, recipient.label),
           match_link: matchLink(config.origin, this.ctx.id.toString(), row.token),
         },
         config.appName,
@@ -743,7 +980,8 @@ export class Drawing extends DurableObject<Env> {
     // Counts only: no name, email or pairing reaches an organizer-addressed message.
     const sent = sql
       .exec<{ n: number }>(
-        "SELECT COUNT(*) AS n FROM sends WHERE kind = 'santa' AND version = ? AND state = 'sent'",
+        `SELECT COUNT(*) AS n FROM sends WHERE ${LATEST_SANTA} AND state = 'sent'`,
+        row.version,
         row.version,
       )
       .one().n;
@@ -877,6 +1115,18 @@ const SEND_STATES: ReadonlySet<string> = new Set(["pending", "sending", "sent", 
 
 function isSendState(value: string): value is SendState {
   return SEND_STATES.has(value);
+}
+
+function isCount(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
+/**
+ * Resends add or replace only `pending` records, which the alarm's send batch tolerates, so they
+ * may run while it holds the flag. Any other operation (a later task's edit) refuses them.
+ */
+function resendAllowed(meta: MetaRow): boolean {
+  return meta.operation === null || meta.operation === SEND_OPERATION;
 }
 
 function hasTable(sql: SqlStorage, name: string): boolean {
