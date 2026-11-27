@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+import { DurableObject } from "cloudflare:workers";
+import { DAY_MS, DEFAULT_CAPS, type Caps } from "../core/caps";
+import { DEFAULT_TEMPLATES, type Template, type TemplateKind } from "../core/templates";
+import { drawingStub } from "./drawing";
+import { organizerStub } from "./organizer";
+
+export interface RegistryEntry {
+  id: string;
+  name: string;
+  organizer: string;
+  createdAt: number;
+  deleteAt: number;
+}
+
+export interface OverdueEntry {
+  id: string;
+  name: string;
+  organizer: string;
+  deleteAt: number;
+}
+
+/** True for a non-negative integer; false for NaN, null, fractions, negatives and non-numbers. */
+function isValidCap(value: unknown): value is number {
+  return Number.isInteger(value) && (value as number) >= 0;
+}
+
+/**
+ * The admin registry: one object with a fixed name (spec section 11). It holds the admin's
+ * templates and caps, and it is the durable deletion work list: an entry for a drawing is removed
+ * only after the Drawing object confirms its storage is empty. Its daily alarm retries every entry
+ * past `delete_at` and records each attempt.
+ */
+export class Registry extends DurableObject<Env> {
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    ctx.blockConcurrencyWhile(async () => {
+      const sql = ctx.storage.sql;
+      sql.exec("CREATE TABLE IF NOT EXISTS templates (kind TEXT PRIMARY KEY, subject TEXT, body TEXT)");
+      sql.exec("CREATE TABLE IF NOT EXISTS caps (key TEXT PRIMARY KEY, value INTEGER)");
+      sql.exec(
+        "CREATE TABLE IF NOT EXISTS drawings (id TEXT PRIMARY KEY, name TEXT, organizer TEXT, created_at INTEGER, delete_at INTEGER, attempts INTEGER DEFAULT 0, last_attempt_at INTEGER)",
+      );
+      if ((await ctx.storage.getAlarm()) === null) {
+        await ctx.storage.setAlarm(Date.now() + DAY_MS);
+      }
+    });
+  }
+
+  async getTemplates(): Promise<Record<TemplateKind, Template>> {
+    const result: Record<TemplateKind, Template> = {
+      santa: { ...DEFAULT_TEMPLATES.santa },
+      draw_private: { ...DEFAULT_TEMPLATES.draw_private },
+      all_sent: { ...DEFAULT_TEMPLATES.all_sent },
+    };
+    const rows = this.ctx.storage.sql
+      .exec<{ kind: string; subject: SqlStorageValue; body: SqlStorageValue }>("SELECT kind, subject, body FROM templates")
+      .toArray();
+    for (const row of rows) {
+      if (!Object.hasOwn(DEFAULT_TEMPLATES, row.kind)) continue;
+      if (typeof row.subject !== "string" || typeof row.body !== "string") continue;
+      result[row.kind as TemplateKind] = { subject: row.subject, body: row.body };
+    }
+    return result;
+  }
+
+  /** Stored overrides over the defaults; an override that is not a non-negative integer is ignored. */
+  async getCaps(): Promise<Caps> {
+    const caps: Caps = { ...DEFAULT_CAPS };
+    const rows = this.ctx.storage.sql
+      .exec<{ key: string; value: SqlStorageValue }>("SELECT key, value FROM caps")
+      .toArray();
+    for (const row of rows) {
+      if (!Object.hasOwn(DEFAULT_CAPS, row.key) || !isValidCap(row.value)) continue;
+      caps[row.key as keyof Caps] = row.value;
+    }
+    return caps;
+  }
+
+  async registerDrawing(e: RegistryEntry): Promise<void> {
+    this.ctx.storage.sql.exec(
+      "INSERT OR IGNORE INTO drawings (id, name, organizer, created_at, delete_at) VALUES (?, ?, ?, ?, ?)",
+      e.id,
+      e.name,
+      e.organizer,
+      e.createdAt,
+      e.deleteAt,
+    );
+  }
+
+  /** Delete now: the entry becomes due immediately and the next alarm purges it. */
+  async markDueNow(id: string, now: number): Promise<void> {
+    this.ctx.storage.sql.exec("UPDATE drawings SET delete_at = ? WHERE id = ?", now, id);
+  }
+
+  /**
+   * Called once the Drawing object's storage is empty: remove the organizer's index entry, then the
+   * registry entry. The registry entry goes last, so a failure here leaves it on the work list.
+   */
+  async confirmDeleted(id: string): Promise<void> {
+    const rows = this.ctx.storage.sql
+      .exec<{ organizer: string }>("SELECT organizer FROM drawings WHERE id = ?", id)
+      .toArray();
+    if (rows.length === 0) return;
+    await organizerStub(this.env, rows[0]!.organizer).forgetDrawing(id);
+    this.ctx.storage.sql.exec("DELETE FROM drawings WHERE id = ?", id);
+  }
+
+  /**
+   * Retry deletion of every entry past `delete_at`. Every error is caught per entry so one bad entry
+   * never blocks the others, and the next alarm is always set, so the retry budget never runs out.
+   */
+  async alarm(): Promise<void> {
+    const now = Date.now();
+    try {
+      const due = this.ctx.storage.sql
+        .exec<{ id: string }>("SELECT id FROM drawings WHERE delete_at <= ? ORDER BY delete_at, id", now)
+        .toArray();
+      for (const { id } of due) {
+        try {
+          this.ctx.storage.sql.exec(
+            "UPDATE drawings SET attempts = attempts + 1, last_attempt_at = ? WHERE id = ?",
+            now,
+            id,
+          );
+          const stub = drawingStub(this.env, id);
+          if (stub === null) continue;
+          if ((await stub.purge()) !== "empty") continue;
+          await this.confirmDeleted(id);
+        } catch {
+          // The entry stays on the work list with its attempt recorded; the next alarm retries it.
+        }
+      }
+    } finally {
+      await this.ctx.storage.setAlarm(Date.now() + DAY_MS);
+    }
+  }
+
+  /** Entries more than 24 hours past `delete_at` and still not confirmed. */
+  async listOverdue(now: number): Promise<OverdueEntry[]> {
+    return this.ctx.storage.sql
+      .exec<{ id: string; name: string; organizer: string; delete_at: number }>(
+        "SELECT id, name, organizer, delete_at FROM drawings WHERE delete_at < ? ORDER BY delete_at, id",
+        now - DAY_MS,
+      )
+      .toArray()
+      .map((r) => ({ id: r.id, name: r.name, organizer: r.organizer, deleteAt: r.delete_at }));
+  }
+}
+
+export function registryStub(env: Env): DurableObjectStub<Registry> {
+  return env.REGISTRY.get(env.REGISTRY.idFromName("registry"));
+}
