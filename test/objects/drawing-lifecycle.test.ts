@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import type { Caller } from "../../src/core/authz";
 import { DEFAULT_CAPS } from "../../src/core/caps";
 import type { DrawingDraft } from "../../src/core/validate";
-import { RETENTION_MS, drawingStub } from "../../src/objects/drawing";
+import { RETENTION_MS, drawingStub, type Drawing } from "../../src/objects/drawing";
 import { organizerStub } from "../../src/objects/organizer";
 import { registryStub } from "../../src/objects/registry";
 
@@ -206,6 +206,10 @@ describe("create and organizerView", () => {
     ["a draft over the participant cap", { caps: { ...DEFAULT_CAPS, maxParticipants: 4 } }],
     ["a malformed organizer email", { organizer: "not-an-email" }],
     ["a time that is not an integer", { now: NaN }],
+    ["a time of 0", { now: 0 }],
+    ["a time an hour ahead", { now: Date.now() + 60 * 60 * 1000 }],
+    ["a time past the last valid alarm date", { now: 8.64e15 }],
+    ["a time six minutes ago", { now: Date.now() - 6 * 60 * 1000 }],
   ])("refuses %s and stores nothing", async (_label, override) => {
     const { stub } = newStub();
     const result = await stub.create({
@@ -228,6 +232,10 @@ describe("drawNames", () => {
     const { stub } = await created(owner);
 
     expect(await stub.drawNames(owner, "key-1")).toEqual({ kind: "drawn" });
+    // The sends run in the alarm, so the draw must set it to fire now, not at delete_at.
+    const alarm = await alarmOf(stub);
+    expect(alarm).not.toBeNull();
+    expect(alarm!).toBeLessThanOrEqual(Date.now());
     const first = await snapshot(stub);
     expect(await stub.drawNames(owner, "key-1")).toEqual({ kind: "drawn" });
     expect(await snapshot(stub)).toEqual(first);
@@ -353,6 +361,40 @@ describe("drawNames", () => {
     await runDurableObjectAlarm(stub);
     expect(await alarmOf(stub)).toBe(now + RETENTION_MS);
     expect((await snapshot(stub)).assignment).toHaveLength(5);
+  });
+});
+
+describe("the delete_at boundary", () => {
+  // Date.now() does not advance in the Workers runtime until I/O happens, so inside one
+  // runInDurableObject callback the method sees exactly the time written as delete_at.
+  it("treats a request at exactly delete_at as due", async () => {
+    const owner = organizer();
+    const { stub } = await created(owner);
+    const result = await runInDurableObject(stub, (instance: Drawing, state) => {
+      state.storage.sql.exec("UPDATE meta SET delete_at = ?", Date.now());
+      return instance.organizerView(owner);
+    });
+    expect(result).toEqual({ kind: "not_found" });
+    expect(await drawingTables(stub)).toEqual([]);
+  });
+
+  it("treats an alarm at exactly delete_at as due", async () => {
+    const { stub } = await created(organizer());
+    await runInDurableObject(stub, (instance: Drawing, state) => {
+      state.storage.sql.exec("UPDATE meta SET delete_at = ?", Date.now());
+      return instance.alarm();
+    });
+    expect(await drawingTables(stub)).toEqual([]);
+  });
+
+  it("is not due one millisecond before delete_at", async () => {
+    const owner = organizer();
+    const { stub } = await created(owner);
+    const result = await runInDurableObject(stub, (instance: Drawing, state) => {
+      state.storage.sql.exec("UPDATE meta SET delete_at = ?", Date.now() + 1);
+      return instance.organizerView(owner);
+    });
+    expect(result).toMatchObject({ kind: "view" });
   });
 });
 

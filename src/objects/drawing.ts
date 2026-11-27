@@ -13,6 +13,12 @@ export const RETENTION_MS = 90 * DAY_MS;
 /** Longest idempotency key accepted by `drawNames`. */
 const MAX_IDEMPOTENCY_KEY_LENGTH = 128;
 
+/**
+ * How far `create`'s `now` may be from this object's clock. Bounding it keeps `now + RETENTION_MS`
+ * a valid alarm time and stops a drawing being created already past `delete_at`.
+ */
+const MAX_CLOCK_SKEW_MS = 5 * 60 * 1000;
+
 /** First delay before retrying a failed alarm or deletion confirmation; doubles per attempt. */
 const RETRY_BASE_MS = 60_000;
 
@@ -89,7 +95,7 @@ function isCaller(caller: unknown): caller is Caller {
 
 function isValidInit(init: CreateInit): boolean {
   if (typeof init !== "object" || init === null) return false;
-  if (!Number.isInteger(init.now) || init.now < 0) return false;
+  if (!Number.isInteger(init.now) || Math.abs(init.now - Date.now()) > MAX_CLOCK_SKEW_MS) return false;
   if (typeof init.organizer !== "string" || !isWellFormedEmail(normalizeEmail(init.organizer))) return false;
   if (typeof init.organizerName !== "string") return false;
   // Fail closed: validateDraft treats a NaN cap as no cap at all.
