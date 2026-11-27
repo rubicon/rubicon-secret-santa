@@ -9,6 +9,19 @@ function freshStub() {
   return organizerStub(env, `${crypto.randomUUID()}@example.com`);
 }
 
+async function usageRows(stub: ReturnType<typeof freshStub>, kind?: "drawing" | "email") {
+  return runInDurableObject(stub, (_instance, state) =>
+    state.storage.sql
+      .exec(
+        kind === undefined
+          ? "SELECT at FROM usage ORDER BY at"
+          : "SELECT at FROM usage WHERE kind = ? ORDER BY at",
+        ...(kind === undefined ? [] : [kind]),
+      )
+      .toArray(),
+  );
+}
+
 const T0 = Date.UTC(2026, 11, 1, 23, 30, 0);
 const DELETE_AFTER = 7_776_000_000;
 
@@ -105,7 +118,7 @@ describe("saved people", () => {
     expect(await stub.listPeople()).toEqual([]);
   });
 
-  it("does not reuse the email slot after a person is removed", async () => {
+  it("frees the email slot when a person is removed", async () => {
     const stub = freshStub();
     const first = await stub.addPerson("Ann", "ann@example.com");
     if (!first.ok) throw new Error("setup failed");
@@ -188,6 +201,81 @@ describe("drawing index and caps", () => {
     expect(await stub.reserveDrawing(entry(1, T0), caps)).toEqual({ ok: true });
   });
 
+  it("fails closed on an invalid maxActiveDrawings, and records nothing", async () => {
+    const stub = freshStub();
+    const bad = [Number.NaN, undefined, null, -1, 1.5, Number.POSITIVE_INFINITY, "10"];
+    for (const value of bad) {
+      const caps = { ...DEFAULT_CAPS, maxActiveDrawings: value as unknown as number };
+      expect(await stub.reserveDrawing(entry(1, T0), caps)).toEqual({
+        ok: false,
+        error: "active_cap",
+      });
+    }
+    const missing: Partial<typeof DEFAULT_CAPS> = { ...DEFAULT_CAPS };
+    delete missing.maxActiveDrawings;
+    expect(await stub.reserveDrawing(entry(1, T0), missing as typeof DEFAULT_CAPS)).toEqual({
+      ok: false,
+      error: "active_cap",
+    });
+    expect(await stub.listDrawings()).toEqual([]);
+    expect(await usageRows(stub)).toEqual([]);
+  });
+
+  it("fails closed on an invalid maxDrawingsPerDay, and records nothing", async () => {
+    const stub = freshStub();
+    const bad = [Number.NaN, undefined, null, -1, 1.5, Number.POSITIVE_INFINITY, "10"];
+    for (const value of bad) {
+      const caps = { ...DEFAULT_CAPS, maxDrawingsPerDay: value as unknown as number };
+      expect(await stub.reserveDrawing(entry(1, T0), caps)).toEqual({
+        ok: false,
+        error: "daily_cap",
+      });
+    }
+    const missing: Partial<typeof DEFAULT_CAPS> = { ...DEFAULT_CAPS };
+    delete missing.maxDrawingsPerDay;
+    expect(await stub.reserveDrawing(entry(1, T0), missing as typeof DEFAULT_CAPS)).toEqual({
+      ok: false,
+      error: "daily_cap",
+    });
+    expect(await stub.listDrawings()).toEqual([]);
+    expect(await usageRows(stub)).toEqual([]);
+  });
+
+  it("checks maxActiveDrawings before maxDrawingsPerDay", async () => {
+    const stub = freshStub();
+    const caps = { ...DEFAULT_CAPS, maxActiveDrawings: Number.NaN, maxDrawingsPerDay: Number.NaN };
+    expect(await stub.reserveDrawing(entry(1, T0), caps)).toEqual({ ok: false, error: "active_cap" });
+  });
+
+  it("fails closed when the caps object itself is missing", async () => {
+    const stub = freshStub();
+    expect(await stub.reserveDrawing(entry(1, T0), undefined as unknown as typeof DEFAULT_CAPS)).toEqual({
+      ok: false,
+      error: "active_cap",
+    });
+    expect(await stub.listDrawings()).toEqual([]);
+  });
+
+  it("refuses a createdAt that is not a finite integer, and records nothing", async () => {
+    const stub = freshStub();
+    for (const createdAt of [Number.NaN, Number.POSITIVE_INFINITY, 1.5]) {
+      const result = await stub.reserveDrawing(
+        { id: "x", name: "X", createdAt, deleteAt: T0 + DELETE_AFTER },
+        DEFAULT_CAPS,
+      );
+      expect(result.ok).toBe(false);
+    }
+    expect(await stub.listDrawings()).toEqual([]);
+    expect(await usageRows(stub)).toEqual([]);
+  });
+
+  it("a far-future createdAt does not erase email history", async () => {
+    const stub = freshStub();
+    expect(await stub.reserveEmails(300, T0, 300)).toBe(true);
+    expect(await stub.reserveDrawing(entry(1, T0 + 100 * DAY_MS), DEFAULT_CAPS)).toEqual({ ok: true });
+    expect(await usageRows(stub, "email")).toEqual([{ at: T0 }]);
+  });
+
   it("two concurrent reservations at the cap grant exactly one", async () => {
     const stub = freshStub();
     const caps = { ...DEFAULT_CAPS, maxActiveDrawings: 1 };
@@ -248,17 +336,49 @@ describe("reserveEmails", () => {
     expect(results.filter(Boolean)).toHaveLength(1);
   });
 
-  it("refuses a negative or fractional count and treats zero as free", async () => {
+  it("refuses a zero, negative, fractional or NaN count and records nothing", async () => {
     const stub = freshStub();
-    expect(await stub.reserveEmails(-1, T0, 300)).toBe(false);
-    expect(await stub.reserveEmails(1.5, T0, 300)).toBe(false);
-    expect(await stub.reserveEmails(0, T0, 300)).toBe(true);
+    for (const count of [0, -1, 1.5, Number.NaN]) {
+      expect(await stub.reserveEmails(count, T0, 300)).toBe(false);
+    }
     expect(await stub.reserveEmails(300, T0, 300)).toBe(true);
+  });
+
+  it("fails closed on a cap that is not a non-negative integer, and records nothing", async () => {
+    const stub = freshStub();
+    for (const cap of [Number.NaN, undefined, null, -1, 1.5, Number.POSITIVE_INFINITY, "300"]) {
+      expect(await stub.reserveEmails(10, T0, cap as unknown as number)).toBe(false);
+    }
+    expect(await usageRows(stub)).toEqual([]);
+    expect(await stub.reserveEmails(300, T0, 300)).toBe(true);
+  });
+
+  it("refuses a now that is not a finite integer, and records nothing", async () => {
+    const stub = freshStub();
+    for (const now of [Number.NaN, Number.POSITIVE_INFINITY, 1.5, undefined, "1"]) {
+      expect(await stub.reserveEmails(10, now as unknown as number, 300)).toBe(false);
+    }
+    expect(await usageRows(stub)).toEqual([]);
+  });
+
+  it("a far-future now does not erase drawing-creation history", async () => {
+    const stub = freshStub();
+    await stub.reserveDrawing(entry(1, T0), DEFAULT_CAPS);
+    expect(await stub.reserveEmails(1, T0 + 100 * DAY_MS, 300)).toBe(true);
+    expect(await usageRows(stub, "drawing")).toEqual([{ at: T0 }]);
   });
 
   it("keeps email and drawing usage separate", async () => {
     const stub = freshStub();
     expect(await stub.reserveEmails(300, T0, 300)).toBe(true);
     expect(await stub.reserveDrawing(entry(1, T0), DEFAULT_CAPS)).toEqual({ ok: true });
+  });
+
+  it("drawing usage does not count toward the email cap", async () => {
+    const stub = freshStub();
+    for (let n = 1; n <= 10; n++) {
+      expect(await stub.reserveDrawing(entry(n, T0 + n), DEFAULT_CAPS)).toEqual({ ok: true });
+    }
+    expect(await stub.reserveEmails(300, T0 + 11, 300)).toBe(true);
   });
 });

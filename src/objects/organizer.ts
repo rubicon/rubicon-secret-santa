@@ -17,6 +17,15 @@ export interface SavedPerson {
 }
 
 export type AddPersonResult = { ok: true; id: number } | { ok: false; error: string };
+/** True for a non-negative integer; false for NaN, Infinity, fractions, negatives and non-numbers. */
+function isValidCap(value: unknown): value is number {
+  return Number.isInteger(value) && (value as number) >= 0;
+}
+
+function isFiniteInteger(value: unknown): value is number {
+  return Number.isInteger(value);
+}
+
 export type ReserveDrawingResult = { ok: true } | { ok: false; error: "active_cap" | "daily_cap" };
 
 /**
@@ -115,10 +124,17 @@ export class Organizer extends DurableObject<Env> {
    * at `e.createdAt`. A drawing already past its `delete_at` no longer counts as active.
    */
   async reserveDrawing(e: DrawingIndexEntry, caps: Caps): Promise<ReserveDrawingResult> {
+    // Fail closed: a cap that is missing or not a non-negative integer (for example NaN from a bad
+    // admin form) would make every comparison below false and grant the reservation.
+    if (!isValidCap(caps?.maxActiveDrawings)) return { ok: false, error: "active_cap" };
+    if (!isValidCap(caps.maxDrawingsPerDay)) return { ok: false, error: "daily_cap" };
+    if (!isFiniteInteger(e?.createdAt) || !isFiniteInteger(e.deleteAt)) {
+      return { ok: false, error: "daily_cap" };
+    }
     return this.ctx.storage.transactionSync((): ReserveDrawingResult => {
       const sql = this.ctx.storage.sql;
       const now = e.createdAt;
-      sql.exec("DELETE FROM usage WHERE at <= ?", now - DAY_MS);
+      sql.exec("DELETE FROM usage WHERE kind = 'drawing' AND at <= ?", now - DAY_MS);
       const active = sql
         .exec<{ n: number }>("SELECT COUNT(*) AS n FROM drawings WHERE delete_at > ?", now)
         .one().n;
@@ -149,15 +165,17 @@ export class Organizer extends DurableObject<Env> {
    * rolling 24 hours ending at `now`, plus `count`, stays within `cap`.
    */
   async reserveEmails(count: number, now: number, cap: number): Promise<boolean> {
-    if (!Number.isInteger(count) || count < 0) return false;
+    // Fail closed, as in reserveDrawing: refuse anything that is not a clean integer.
+    if (!isValidCap(cap) || !isFiniteInteger(now)) return false;
+    if (!Number.isInteger(count) || count < 1) return false;
     return this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
-      sql.exec("DELETE FROM usage WHERE at <= ?", now - DAY_MS);
+      sql.exec("DELETE FROM usage WHERE kind = 'email' AND at <= ?", now - DAY_MS);
       const used = sql
         .exec<{ n: number }>("SELECT COALESCE(SUM(count), 0) AS n FROM usage WHERE kind = 'email'")
         .one().n;
       if (used + count > cap) return false;
-      if (count > 0) sql.exec("INSERT INTO usage (kind, at, count) VALUES ('email', ?, ?)", now, count);
+      sql.exec("INSERT INTO usage (kind, at, count) VALUES ('email', ?, ?)", now, count);
       return true;
     });
   }
