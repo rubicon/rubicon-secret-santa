@@ -14,7 +14,7 @@ import { checkStateChange, csrfToken, withSecurityHeaders, type ResponseKind } f
 
 const JSON_TYPE = { "Content-Type": "application/json" };
 
-/** A request body larger than this cannot be a match fragment. */
+/** A request body larger than this many bytes cannot be a match fragment. */
 const MAX_API_BODY = 1024;
 
 /** A drawing id as `DurableObjectId.toString()` writes it. */
@@ -464,9 +464,40 @@ async function deleteDrawing(ctx: OrganizerContext, id: string, fd: FormData): P
 // ---------------------------------------------------------------------------------------------
 // The link-holder API
 
+/**
+ * The body as text, or null once it is over `limit` bytes (review M10). The API is unauthenticated,
+ * so a declared Content-Length over the limit is refused before anything is read, and the read
+ * itself stops at the limit, so a missing or false header cannot make it hold a large body.
+ */
+async function readCapped(req: Request, limit: number): Promise<string | null> {
+  const declared = req.headers.get("Content-Length");
+  if (declared !== null && /^\d+$/.test(declared) && Number(declared) > limit) return null;
+  if (req.body === null) return "";
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > limit) {
+      await reader.cancel();
+      return null;
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(bytes);
+}
+
 async function readFragment(req: Request): Promise<{ drawingId: string; token: string } | null> {
-  const text = await req.text();
-  if (text.length > MAX_API_BODY) return null;
+  const text = await readCapped(req, MAX_API_BODY);
+  if (text === null) return null;
   let body: unknown;
   try {
     body = JSON.parse(text);

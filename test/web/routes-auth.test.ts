@@ -307,6 +307,55 @@ describe("match API", () => {
     expect(await snapshot(await apiPost("/api/match", body))).toEqual(await snapshot(await apiPost("/api/match", "not json")));
   });
 
+  /** A body of `total` bytes in 16 KiB chunks, with no Content-Length, that counts what is read. */
+  function countingBody(total: number) {
+    const chunk = new Uint8Array(16 * 1024).fill(0x78);
+    const counter = { pulled: 0 };
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (counter.pulled >= total) {
+          controller.close();
+          return;
+        }
+        counter.pulled += chunk.byteLength;
+        controller.enqueue(chunk.slice());
+      },
+    });
+    return { body, counter };
+  }
+
+  it.each(["/api/match", "/api/match/resend"])(
+    "%s stops reading a body with no Content-Length once it passes the limit (review M10)",
+    async (path) => {
+      const total = 4 * 1024 * 1024;
+      const { body, counter } = countingBody(total);
+      const req = new Request(`${ORIGIN}${path}`, {
+        method: "POST",
+        headers: { Origin: ORIGIN, "Content-Type": "application/json" },
+        body,
+      });
+      expect(req.headers.get("Content-Length")).toBeNull();
+      const res = await route(req, env, createExecutionContext());
+      expect(await snapshot(res)).toEqual(await snapshot(await apiPost("/api/match", "not json")));
+      expect(counter.pulled).toBeLessThan(total / 4);
+    },
+  );
+
+  it.each(["/api/match", "/api/match/resend"])(
+    "%s refuses a declared Content-Length over the limit without reading the body (review M10)",
+    async (path) => {
+      const { body, counter } = countingBody(4 * 1024 * 1024);
+      const req = new Request(`${ORIGIN}${path}`, {
+        method: "POST",
+        headers: { Origin: ORIGIN, "Content-Type": "application/json", "Content-Length": "4194304" },
+        body,
+      });
+      const res = await route(req, env, createExecutionContext());
+      expect(await snapshot(res)).toEqual(await snapshot(await apiPost("/api/match", "not json")));
+      expect(counter.pulled).toBeLessThan(64 * 1024);
+    },
+  );
+
   it("answers an internal failure with the same not-found", async () => {
     // A real fault: a malformed APP_ORIGIN makes parseConfig throw inside the resend handler.
     const broken = { ...env, APP_ORIGIN: "not an origin" } as Env;
