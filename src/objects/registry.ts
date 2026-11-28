@@ -126,16 +126,23 @@ export class Registry extends DurableObject<Env> {
   /**
    * Called once the Drawing object's storage is empty: remove the organizer's index entry, then the
    * registry entry. The registry entry goes last, so a failure here leaves it on the work list. An
-   * id with no entry is already confirmed. A failure is returned rather than thrown, because a
-   * throw across Durable Object RPC is reported as an uncaught exception even when the caller (the
-   * Drawing object, which retries) catches it.
+   * id with no entry has nothing left here; its index entry is still removed when the Drawing object
+   * names its `organizer` (review I1: a drawing whose registration never happened must not stay in
+   * the organizer's index). The entry's own organizer always wins over the one passed. A failure is
+   * returned rather than thrown, because a throw across Durable Object RPC is reported as an
+   * uncaught exception even when the caller (the Drawing object, which retries) catches it.
    */
-  async confirmDeleted(id: string): Promise<ConfirmDeletedResult> {
+  async confirmDeleted(id: string, organizer?: string): Promise<ConfirmDeletedResult> {
     try {
       const rows = this.ctx.storage.sql
         .exec<{ organizer: string }>("SELECT organizer FROM drawings WHERE id = ?", id)
         .toArray();
-      if (rows.length === 0) return { ok: true };
+      if (rows.length === 0) {
+        if (typeof organizer === "string" && organizer.length > 0) {
+          await organizerStub(this.env, organizer).forgetDrawing(id);
+        }
+        return { ok: true };
+      }
       await organizerStub(this.env, rows[0]!.organizer).forgetDrawing(id);
       this.ctx.storage.sql.exec("DELETE FROM drawings WHERE id = ?", id);
       return { ok: true };

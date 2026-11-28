@@ -1086,19 +1086,25 @@ export class Drawing extends DurableObject<Env> {
     return true;
   }
 
+  /**
+   * The organizer is read before `deleteAll()` and handed to the registry, so the organizer's index
+   * entry is removed even when the registry holds no row for this drawing (review I1).
+   */
   private async deleteEverything(): Promise<void> {
+    const organizer = this.readMeta()?.organizer;
     await this.ctx.storage.deleteAll();
-    await this.confirmDeleted();
+    await this.confirmDeleted(organizer);
   }
 
   /**
    * Ask the registry to drop its entry and the organizer's index entry. On failure the storage is
-   * already empty, so only an alarm is left behind to try again.
+   * already empty, so only an alarm is left behind to try again. That retry no longer knows the
+   * organizer, so it relies on the registry's own row.
    */
-  private async confirmDeleted(): Promise<void> {
+  private async confirmDeleted(organizer?: string): Promise<void> {
     let ok = false;
     try {
-      ok = (await registryStub(this.env).confirmDeleted(this.ctx.id.toString())).ok;
+      ok = (await registryStub(this.env).confirmDeleted(this.ctx.id.toString(), organizer)).ok;
     } catch {
       ok = false;
     }

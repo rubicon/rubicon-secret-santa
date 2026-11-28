@@ -390,18 +390,17 @@ describe("the create form", () => {
   });
 });
 
-describe("rolling back a create the registry refused (Ruling G)", () => {
-  // The registry refuses only an empty id or organizer, non-integer times, or deleteAt before
-  // createdAt. The route derives all of those from validated values, so no request can make it
-  // refuse; the rollback itself is tested here on a real drawing and real organizer index.
-  it("purges the drawing and forgets the organizer entry", async () => {
+describe("rolling back a create that did not succeed (Ruling G, Ruling P, review I1)", () => {
+  // A create that throws cannot be produced without a stub; the rollback itself is tested here on
+  // a real drawing, a real registry entry and a real organizer index entry.
+  it("purges the drawing, then removes the organizer entry and the registry entry", async () => {
     const email = freshOrganizer();
     const id = env.DRAWING.newUniqueId().toString();
     const now = Date.now();
     const org = organizerStub(env, email);
-    expect(await org.reserveDrawing({ id, name: "Doomed", createdAt: now, deleteAt: now + 90 * DAY_MS }, DEFAULT_CAPS)).toEqual(
-      { ok: true },
-    );
+    const entry = { id, name: "Doomed", createdAt: now, deleteAt: now + 90 * DAY_MS };
+    expect(await org.reserveDrawing(entry, DEFAULT_CAPS)).toEqual({ ok: true });
+    expect(await registryStub(env).registerDrawing({ ...entry, organizer: email })).toEqual({ ok: true });
     const stub = drawingStub(env, id)!;
     expect(
       await stub.create({
@@ -421,13 +420,49 @@ describe("rolling back a create the registry refused (Ruling G)", () => {
       }),
     ).toEqual({ ok: true });
 
-    expect(await rollBackCreate(env, email, id)).toBe(true);
+    expect(await rollBackCreate(env, id, now)).toBe(true);
     expect(await org.listDrawings()).toEqual([]);
+    expect(await registryRowsFor(email)).toBe(0);
     const tables = await runInDurableObject(stub, (_i, state) =>
       state.storage.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table'").one().n,
     );
     expect(tables).toBe(0);
     expect(await runInDurableObject(stub, (_i, state) => state.storage.getAlarm())).toBeNull();
+  });
+
+  it("marks the registry entry due when the confirmation fails, and keeps the index entry for it", async () => {
+    const email = freshOrganizer();
+    const id = env.DRAWING.newUniqueId().toString();
+    const now = Date.now();
+    const entry = { id, name: "Doomed", createdAt: now, deleteAt: now + 90 * DAY_MS };
+    expect(await organizerStub(env, email).reserveDrawing(entry, DEFAULT_CAPS)).toEqual({ ok: true });
+    expect(await registryStub(env).registerDrawing({ ...entry, organizer: email })).toEqual({ ok: true });
+    // A NULL organizer makes the registry's confirmation fail for real (no mocks).
+    await runInDurableObject(registryStub(env), (_i, state) => {
+      state.storage.sql.exec("UPDATE drawings SET organizer = NULL WHERE id = ?", id);
+    });
+
+    expect(await rollBackCreate(env, id, now)).toBe(false);
+
+    const row = await runInDurableObject(registryStub(env), (_i, state) =>
+      state.storage.sql.exec<{ delete_at: number }>("SELECT delete_at FROM drawings WHERE id = ?", id).one(),
+    );
+    expect(row.delete_at).toBe(now);
+    expect((await organizerStub(env, email).listDrawings()).map((d) => d.id)).toEqual([id]);
+    await runInDurableObject(registryStub(env), (_i, state) => {
+      state.storage.sql.exec("DELETE FROM drawings WHERE id = ?", id);
+    });
+  });
+
+  it("a create the Drawing object refuses leaves no index entry and no registry entry", async () => {
+    // A real refusal with no stub: Access and the organizer list accept this address, but the
+    // Drawing object refuses an organizer address without a dot in its domain.
+    const email = await named(`${crypto.randomUUID()}@example`);
+    const res = await call(email, "/organizer/drawings", { fields: drawingFields({ name: "Refused drawing" }) });
+    expect(res.status).toBe(400);
+    expect(fieldError(await res.text(), "form")).toContain("could not be created, so nothing was saved");
+    expect(await organizerStub(env, email).listDrawings()).toEqual([]);
+    expect(await registryRowsFor(email)).toBe(0);
   });
 });
 
@@ -539,6 +574,42 @@ describe("the drawing page", () => {
     expect(done.headers.get("Location")).toBe("/organizer");
     expect((await call(email, `/organizer/drawings/${id}`)).status).toBe(404);
     expect(await text(email, "/organizer")).not.toContain("Winter exchange");
+  });
+
+  it("Delete now of a drawing with no registry row also drops it from the dashboard (review I1, probe A2)", async () => {
+    const email = await named(freshOrganizer());
+    // A create that stopped between create and registration: indexed and created, not registered.
+    const id = env.DRAWING.newUniqueId().toString();
+    const now = Date.now();
+    expect(
+      await organizerStub(env, email).reserveDrawing(
+        { id, name: "Orphan drawing", createdAt: now, deleteAt: now + 90 * DAY_MS },
+        DEFAULT_CAPS,
+      ),
+    ).toEqual({ ok: true });
+    expect(
+      await drawingStub(env, id)!.create({
+        draft: {
+          name: "Orphan drawing",
+          mode: "private",
+          allowMutual: true,
+          exchangeDate: null,
+          budget: null,
+          participants: THREE.map((p) => ({ name: p.name, label: null, email: p.email })),
+          exclusions: [],
+        },
+        organizer: email,
+        organizerName: "Pat",
+        caps: DEFAULT_CAPS,
+        now,
+      }),
+    ).toEqual({ ok: true });
+    expect(await text(email, "/organizer")).toContain("Orphan drawing");
+
+    const done = await call(email, `/organizer/drawings/${id}/delete`, { fields: { confirm: "yes" } });
+    expect(done.status).toBe(303);
+    expect(await text(email, "/organizer")).not.toContain("Orphan drawing");
+    expect(await organizerStub(env, email).listDrawings()).toEqual([]);
   });
 
   it("another organizer gets 404 for the page and every action", async () => {

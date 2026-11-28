@@ -231,25 +231,33 @@ function capMessage(error: "active_cap" | "daily_cap", caps: Caps): string {
 }
 
 /**
- * Undo a create whose registry entry was refused (Ruling G): no Drawing may live without a
- * work-list row. The drawing is purged first; only once it is empty is the organizer's index entry
- * forgotten, so a failed purge leaves the drawing listed, where the organizer can still delete it.
- * True when both steps succeeded.
+ * Undo a create that did not succeed, once its registry entry exists (Ruling G, review I1): purge
+ * the drawing, then let the registry confirm the deletion, which removes the organizer's index
+ * entry and then its own row. If any step fails, the entry is marked due, so the registry's next
+ * alarm purges the drawing and confirms it; nothing of a failed create waits for the 90-day rule.
+ * True when the purge and the confirmation both succeeded.
  */
-export async function rollBackCreate(env: Env, organizerEmail: string, id: string): Promise<boolean> {
+export async function rollBackCreate(env: Env, id: string, now: number): Promise<boolean> {
   try {
     const stub = drawingStub(env, id);
     if (stub !== null) await stub.purge();
-    await organizerStub(env, organizerEmail).forgetDrawing(id);
-    return true;
+    if ((await registryStub(env).confirmDeleted(id)).ok) return true;
   } catch {
-    return false;
+    // Left to the registry's alarm below.
   }
+  try {
+    await registryStub(env).markDueNow(id, now);
+  } catch {
+    // The entry keeps its delete_at, and the registry's alarm cleans it up then.
+  }
+  return false;
 }
 
 /**
  * The create flow (Ruling G and Task 10), reading every result: the form's own checks and
- * validateDraft; reserveDrawing; create; registerDrawing; then a 303 to the new drawing.
+ * validateDraft; reserveDrawing; registerDrawing; create; then a 303 to the new drawing. The
+ * registry entry is written before the drawing exists (review I1), so every drawing, and every
+ * index entry that outlives a failed create, has a work-list row that ends it.
  */
 async function createDrawing(ctx: OrganizerContext, fd: FormData): Promise<Response> {
   const { env, caller } = ctx;
@@ -287,47 +295,48 @@ async function createDrawing(ctx: OrganizerContext, fd: FormData): Promise<Respo
   const reserved = await org.reserveDrawing({ id, name, createdAt: now, deleteAt }, caps);
   if (!reserved.ok) return formError(capMessage(reserved.error, caps), 400);
 
-  const stub = drawingStub(env, id)!;
-  let created: CreateResult | null;
-  try {
-    created = await stub.create({ draft: built.draft, organizer: caller.email, organizerName: displayName, caps, now });
-  } catch {
-    // The call may have completed before it failed, so the drawing may exist. It is registered
-    // below before anything else, so it is never live without a work-list row, then rolled back.
-    created = null;
-  }
-  if (created !== null && !created.ok) {
-    // Nothing was stored, so the reservation is released (its creation still counts toward the
-    // daily cap, as forgetDrawing documents).
-    try {
-      await org.forgetDrawing(id);
-    } catch {
-      // The entry points at an empty object; the organizer's list shows it until it expires.
-    }
-    return formError("The drawing could not be created, so nothing was saved. Check the details and submit the form again.", 400);
-  }
-
+  // Ruling G: registered before the drawing exists, so it is never usable without a work-list row.
   let registered = false;
   try {
     registered = (await registryStub(env).registerDrawing({ id, name, organizer: caller.email, createdAt: now, deleteAt })).ok;
   } catch {
     registered = false;
   }
-  if (!registered || created === null) {
-    // Ruling G: a refused registration must not leave a live drawing without a work-list row.
-    // Ruling P: a create that threw is undone too. It is undrawn and has emailed no one, so purging
-    // it is never worse than "not created". If it did commit, the registry row above still covers it,
-    // and the registry's alarm purges the empty object again and confirms at delete_at.
-    // rollBackCreate keeps the organizer's entry only if the purge itself fails.
-    const undone = await rollBackCreate(env, caller.email, id);
-    return formError(
-      undone
-        ? "The drawing could not be created, so nothing was saved. Submit the form again."
-        : "We could not confirm whether the drawing was created. Check your drawings list before creating it again.",
-      500,
-    );
+  if (!registered) {
+    // No drawing was created, so only the reservation is released (its creation still counts toward
+    // the daily cap, as forgetDrawing documents). A registration that threw after it committed is
+    // confirmed by the registry's alarm at delete_at, which also forgets this entry.
+    try {
+      await org.forgetDrawing(id);
+    } catch {
+      // Left for the registry's alarm, if the registration committed.
+    }
+    return formError("The drawing could not be created, so nothing was saved. Submit the form again.", 500);
   }
-  return redirect(`/organizer/drawings/${id}`);
+
+  const stub = drawingStub(env, id)!;
+  let created: CreateResult | null;
+  try {
+    created = await stub.create({ draft: built.draft, organizer: caller.email, organizerName: displayName, caps, now });
+  } catch {
+    // The call may have completed before it failed, so the drawing may exist.
+    created = null;
+  }
+  if (created !== null && created.ok) return redirect(`/organizer/drawings/${id}`);
+
+  // Ruling P: a create that threw is undone like a refused one. It is undrawn and has emailed no
+  // one, so purging it is never worse than "not created". A refused create stored nothing, and the
+  // purge writes nothing.
+  const undone = await rollBackCreate(env, id, now);
+  if (created !== null) {
+    return formError("The drawing could not be created, so nothing was saved. Check the details and submit the form again.", 400);
+  }
+  return formError(
+    undone
+      ? "The drawing could not be created, so nothing was saved. Submit the form again."
+      : "The drawing could not be created. If it shows in your drawings list, it will be deleted automatically within a day. Submit the form again.",
+    500,
+  );
 }
 
 // ---------------------------------------------------------------------------------------------

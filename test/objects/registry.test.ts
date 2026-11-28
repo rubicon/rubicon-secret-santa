@@ -244,6 +244,38 @@ describe("alarm", () => {
     expect(Math.abs(alarm! - (Date.now() + DAY_MS))).toBeLessThan(60_000);
   });
 
+  it("removes the entries of a drawing that was reserved and registered but never created (review I1)", async () => {
+    const stub = freshRegistry();
+    const email = organizerEmail();
+    const id = newDrawingId();
+    const now = Date.now();
+    await organizerStub(env, email).reserveDrawing(
+      { id, name: "Drawing", createdAt: now, deleteAt: now + DAY_MS },
+      DEFAULT_CAPS,
+    );
+    await stub.registerDrawing(entry(id, email, now + DAY_MS));
+    await stub.markDueNow(id, now);
+
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+
+    // The purge of the never-created drawing wrote nothing, and both entries are gone.
+    expect(await drawingIsEmpty(id)).toBe(true);
+    expect(await registryRows(stub)).toEqual([]);
+    expect(await organizerStub(env, email).listDrawings()).toEqual([]);
+  });
+
+  it("confirmDeleted with no entry still forgets the index entry of the organizer it is given (review I1)", async () => {
+    const stub = freshRegistry();
+    const email = organizerEmail();
+    const id = newDrawingId();
+    await organizerStub(env, email).reserveDrawing(
+      { id, name: "Drawing", createdAt: Date.now(), deleteAt: Date.now() + DAY_MS },
+      DEFAULT_CAPS,
+    );
+    expect(await stub.confirmDeleted(id, email)).toEqual({ ok: true });
+    expect(await organizerStub(env, email).listDrawings()).toEqual([]);
+  });
+
   it("leaves a drawing that is not yet due alone", async () => {
     const stub = freshRegistry();
     const id = newDrawingId();

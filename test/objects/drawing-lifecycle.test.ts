@@ -54,6 +54,18 @@ async function created(owner: Caller, d: DrawingDraft = draft(), now = Date.now(
   return { id, stub };
 }
 
+/**
+ * A drawing in the organizer's index but with no registry row: the create flow stopped between
+ * create and registration (review I1, window 2).
+ */
+async function indexedOnly(owner: Caller) {
+  const now = Date.now();
+  const { id, stub } = await created(owner, draft(), now);
+  const entry = { id, name: "Family drawing", createdAt: now, deleteAt: now + RETENTION_MS };
+  expect(await organizerStub(env, owner.email).reserveDrawing(entry, DEFAULT_CAPS)).toEqual({ ok: true });
+  return { id, stub };
+}
+
 /** Register the drawing the way the create route will: organizer index, then registry. */
 async function registered(owner: Caller) {
   const now = Date.now();
@@ -485,6 +497,19 @@ describe("alarm deletion", () => {
     expect(await drawingTables(stub)).toEqual([]);
     expect(await alarmOf(stub)).toBeNull();
   });
+
+  it("removes the organizer's index entry even when the drawing has no registry row (review I1, probe A)", async () => {
+    const owner = organizer();
+    const { id, stub } = await indexedOnly(owner);
+    expect(await registryHas(id)).toBe(false);
+    await expire(stub);
+
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+
+    expect(await drawingTables(stub)).toEqual([]);
+    expect(await indexHas(owner, id)).toBe(false);
+    expect(await alarmOf(stub)).toBeNull();
+  });
 });
 
 describe("deleteNow", () => {
@@ -554,6 +579,15 @@ describe("deleteNow", () => {
     expect(await stub.deleteNow(owner)).toBe("deleted");
     expect(await drawingTables(stub)).toEqual([]);
     expect(await alarmOf(stub)).toBeNull();
+  });
+
+  it("removes the organizer's index entry of a drawing that was never registered (review I1, probe A2)", async () => {
+    const owner = organizer();
+    const { id, stub } = await indexedOnly(owner);
+    expect(await stub.deleteNow(owner)).toBe("deleted");
+    expect(await drawingTables(stub)).toEqual([]);
+    expect(await indexHas(owner, id)).toBe(false);
+    expect(await registryHas(id)).toBe(false);
   });
 });
 
