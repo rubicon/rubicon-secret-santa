@@ -7,6 +7,10 @@
 const CSP =
   "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
+/** Every powerful browser feature off: the app uses none of them (MDN, Permissions-Policy). */
+const PERMISSIONS_POLICY =
+  "accelerometer=(), camera=(), display-capture=(), geolocation=(), gyroscope=(), hid=(), magnetometer=(), microphone=(), midi=(), payment=(), serial=(), usb=()";
+
 /**
  * `page` is public content. `organizer` pages show names, emails and the form token, so like the
  * match page and the API they must not be cached or indexed.
@@ -22,6 +26,10 @@ export function withSecurityHeaders(res: Response, kind: ResponseKind): Response
   const out = new Response(res.body, res);
   out.headers.set("Content-Security-Policy", CSP);
   out.headers.set("X-Content-Type-Options", "nosniff");
+  // One year, with no includeSubDomains or preload: those reach the operator's other hostnames, so
+  // they are the zone owner's choice.
+  out.headers.set("Strict-Transport-Security", "max-age=31536000");
+  out.headers.set("Permissions-Policy", PERMISSIONS_POLICY);
   // Organizer pages hold the forms. Under `no-referrer` a browser sends `Origin: null` on a plain
   // form POST (Fetch Standard, "append a request `Origin` header"), which checkStateChange refuses.
   // `same-origin` keeps the real Origin on the app's own forms and still sends no referrer to any

@@ -12,6 +12,9 @@ const EMAIL = "organizer@example.com";
 const CSP =
   "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
+const PERMISSIONS_POLICY =
+  "accelerometer=(), camera=(), display-capture=(), geolocation=(), gyroscope=(), hid=(), magnetometer=(), microphone=(), midi=(), payment=(), serial=(), usb=()";
+
 /**
  * Organizer pages send `same-origin`: under `no-referrer` a browser sends `Origin: null` on a plain
  * form POST (Fetch Standard, "append a request `Origin` header"), which checkStateChange refuses.
@@ -21,6 +24,9 @@ function expectBaseHeaders(res: Response, referrer = "no-referrer"): void {
   expect(res.headers.get("Content-Security-Policy")).toBe(CSP);
   expect(res.headers.get("X-Content-Type-Options")).toBe("nosniff");
   expect(res.headers.get("Referrer-Policy")).toBe(referrer);
+  // Review M6: HTTPS only, and every powerful browser feature off.
+  expect(res.headers.get("Strict-Transport-Security")).toBe("max-age=31536000");
+  expect(res.headers.get("Permissions-Policy")).toBe(PERMISSIONS_POLICY);
 }
 
 function expectPrivateHeaders(res: Response): void {
