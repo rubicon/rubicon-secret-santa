@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { env, exports } from "cloudflare:workers";
-import { runInDurableObject } from "cloudflare:test";
+import { createExecutionContext, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { DEFAULT_CAPS } from "../../src/core/caps";
 import { drawingStub } from "../../src/objects/drawing";
+import { route } from "../../src/web/router";
 import { csrfToken } from "../../src/web/security";
 import { accessHeaders, signAccessJwt } from "../helpers/access";
 
@@ -32,6 +33,20 @@ describe("organizer sign-in", () => {
   it("refuses a request with no Access header", async () => {
     const res = await get("/organizer");
     expect(res.status).toBe(403);
+  });
+
+  it("refuses a HEAD with no Access header", async () => {
+    const res = await exports.default.fetch(`${ORIGIN}/organizer`, { method: "HEAD" });
+    expect(res.status).toBe(403);
+  });
+
+  it("refuses, and does not fail, when the Access configuration is broken", async () => {
+    // A real fault: an empty ACCESS_AUD makes parseConfig throw inside the sign-in check.
+    const broken = { ...env, ACCESS_AUD: "" } as Env;
+    const req = new Request(`${ORIGIN}/organizer`, { headers: await accessHeaders(ORGANIZER) });
+    const res = await route(req, broken, createExecutionContext());
+    expect(res.status).toBe(403);
+    expect(await res.text()).toBe(await (await get("/organizer")).text());
   });
 
   it("refuses a valid token for an email not on the organizer list, without echoing it", async () => {
@@ -250,8 +265,41 @@ describe("match API", () => {
     expect(await res.text()).not.toContain(token);
   });
 
+  it("answers an oversized body with the same not-found", async () => {
+    const { id, token } = await drawnWithToken();
+    // A live fragment, padded past the 1024-character limit, still gets nothing.
+    const body = JSON.stringify({ fragment: `${id}.${token}`, padding: "x".repeat(2000) });
+    expect(await snapshot(await apiPost("/api/match", body))).toEqual(await snapshot(await apiPost("/api/match", "not json")));
+  });
+
+  it("answers an internal failure with the same not-found", async () => {
+    // A real fault: a malformed APP_ORIGIN makes parseConfig throw inside the resend handler.
+    const broken = { ...env, APP_ORIGIN: "not an origin" } as Env;
+    const req = new Request(`${ORIGIN}/api/match/resend`, {
+      method: "POST",
+      headers: { Origin: ORIGIN, "Content-Type": "application/json" },
+      body: JSON.stringify({ fragment: `${"0".repeat(64)}.${"A".repeat(43)}` }),
+    });
+    const res = await route(req, broken, createExecutionContext());
+    expect(await snapshot(res)).toEqual(await snapshot(await apiPost("/api/match", "not json")));
+  });
+
   it("answers a GET to the API with the same not-found", async () => {
     const res = await get("/api/match");
     expect(await snapshot(res)).toEqual(await snapshot(await apiPost("/api/match", "not json")));
+  });
+});
+
+describe("unexpected errors", () => {
+  it("become a generic 500 page with the security headers and no detail", async () => {
+    // A real fault: without the assets binding, serving a static path throws a TypeError.
+    const broken = { ...env, ASSETS: undefined } as unknown as Env;
+    const res = await route(new Request(`${ORIGIN}/style.css`), broken, createExecutionContext());
+    expect(res.status).toBe(500);
+    expect(res.headers.get("Content-Security-Policy")).toContain("default-src 'none'");
+    expect(res.headers.get("Referrer-Policy")).toBe("no-referrer");
+    const body = await res.text();
+    expect(body).toContain("Something went wrong");
+    expect(body).not.toMatch(/TypeError|ASSETS|undefined|stack/i);
   });
 });

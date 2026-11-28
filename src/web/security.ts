@@ -3,11 +3,15 @@
 const CSP =
   "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
-export type ResponseKind = "page" | "match" | "api";
+/**
+ * `page` is public content. `organizer` pages show names, emails and the form token, so like the
+ * match page and the API they must not be cached or indexed.
+ */
+export type ResponseKind = "page" | "organizer" | "match" | "api";
 
 /**
- * Every response leaves through here (spec sections 8 and 12). The match page and the API also
- * get `no-store` and `noindex`. The response is copied first, because one from `fetch()` or the
+ * Every response leaves through here (spec sections 8 and 12). Every kind but `page` also gets
+ * `no-store` and `noindex`. The response is copied first, because one from `fetch()` or the
  * assets binding has immutable headers.
  */
 export function withSecurityHeaders(res: Response, kind: ResponseKind): Response {

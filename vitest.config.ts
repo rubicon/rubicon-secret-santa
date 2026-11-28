@@ -10,7 +10,9 @@ const CERTS_PATH = "/cdn-cgi/access/certs";
  */
 const CONTROL_HOST = "outbound-control.example.com";
 
-type Step = ReadonlyArray<"k1" | "k2"> | 503;
+type Keys = ReadonlyArray<"k1" | "k2">;
+/** Serve these keys, answer 503, or serve the keys only after `delayMs`. */
+type Step = Keys | 503 | { delayMs: number; keys: Keys };
 
 /**
  * What each test team domain's certs endpoint returns on its first, second, ... request; the last
@@ -18,7 +20,12 @@ type Step = ReadonlyArray<"k1" | "k2"> | 503;
  * these counters never leak between tests.
  */
 const PLANS: Record<string, readonly Step[]> = {
-  "example.cloudflareaccess.com": [["k1"]],
+  // The configured domain answers after a second, so a request can be cancelled while it is the
+  // one fetching certs (test/web/certs-abort.test.ts). Each test file has its own module state,
+  // so each file's first organizer request pays this once.
+  "example.cloudflareaccess.com": [{ delayMs: 1000, keys: ["k1"] }],
+  // Slower than the Worker's 5 s certs timeout.
+  "hang.access.example.com": [{ delayMs: 7000, keys: ["k1"] }],
   "ttl.access.example.com": [["k1"]],
   "rotate.access.example.com": [["k1"], ["k1", "k2"]],
   "concurrent.access.example.com": [["k1"], ["k1", "k2"]],
@@ -42,7 +49,7 @@ export default defineConfig({
           bindings: { CSRF_SECRET: "test-csrf-secret" },
           // Every global fetch() from the Worker and the tests lands here (Miniflare
           // WorkerOptions.outboundService, function form). Nothing reaches the network.
-          outboundService: (request) => {
+          outboundService: async (request) => {
             const url = new URL(request.url);
             if (url.hostname === CONTROL_HOST && url.pathname === "/count") {
               return json({ count: counts.get(url.searchParams.get("host") ?? "") ?? 0 });
@@ -55,6 +62,10 @@ export default defineConfig({
             counts.set(url.hostname, served);
             const step = plan[Math.min(served, plan.length) - 1]!;
             if (step === 503) return new Response("Service unavailable", { status: 503 });
+            if ("delayMs" in step) {
+              await new Promise((resolve) => setTimeout(resolve, step.delayMs));
+              return json({ keys: step.keys.map((kid) => keys[kid].publicJwk) });
+            }
             return json({ keys: step.map((kid) => keys[kid].publicJwk) });
           },
         },

@@ -4,7 +4,7 @@ import { authorizeOrganizer, type Caller } from "../core/authz";
 import { hashToken, parseMatchFragment } from "../core/token";
 import { parseConfig } from "../env";
 import { drawingStub } from "../objects/drawing";
-import { checkStateChange, withSecurityHeaders } from "./security";
+import { checkStateChange, withSecurityHeaders, type ResponseKind } from "./security";
 
 const HTML = { "Content-Type": "text/html; charset=utf-8" };
 const JSON_TYPE = { "Content-Type": "application/json" };
@@ -24,6 +24,10 @@ function json(value: unknown, status: number): Response {
 }
 
 const notFoundPage = (): Response => html("<title>Not found</title>\n<h1>Not found</h1>", 404);
+
+/** Any unexpected error. It carries no detail of the error or the request. */
+const errorPage = (): Response =>
+  html("<title>Something went wrong</title>\n<h1>Something went wrong</h1>\n<p>Please try again later.</p>", 500);
 
 /** The one refusal for organizer paths. It names no one and echoes nothing from the request. */
 const forbiddenPage = (): Response =>
@@ -158,18 +162,40 @@ async function publicRoute(req: Request, env: Env, path: string): Promise<Respon
   return asset;
 }
 
+async function dispatch(req: Request, env: Env, path: string, kind: ResponseKind): Promise<Response> {
+  switch (kind) {
+    case "organizer":
+      return organizer(req, env, path);
+    case "api":
+      return matchApi(req, env, path);
+    case "match":
+      return req.method === "GET" || req.method === "HEAD" ? matchShell() : notFoundPage();
+    default:
+      return publicRoute(req, env, path);
+  }
+}
+
+function kindOf(path: string): ResponseKind {
+  if (isOrganizerPath(path)) return "organizer";
+  if (path === "/api" || path.startsWith("/api/")) return "api";
+  if (path === "/m") return "match";
+  return "page";
+}
+
 /**
  * Route groups of spec section 12: public pages and static assets; the link-holder API; and the
  * organizer pages, each organizer request checked here even though Access also guards them at the
- * edge. Every response carries the security headers.
+ * edge. Every response carries the security headers, including the generic 500 for an error that
+ * escapes a handler.
  */
 export async function route(req: Request, env: Env, _ctx: ExecutionContext): Promise<Response> {
   const path = new URL(req.url).pathname;
-  if (isOrganizerPath(path)) return withSecurityHeaders(await organizer(req, env, path), "page");
-  if (path === "/api" || path.startsWith("/api/")) return withSecurityHeaders(await matchApi(req, env, path), "api");
-  if (path === "/m") {
-    const res = req.method === "GET" || req.method === "HEAD" ? matchShell() : notFoundPage();
-    return withSecurityHeaders(res, "match");
+  const kind = kindOf(path);
+  let res: Response;
+  try {
+    res = await dispatch(req, env, path, kind);
+  } catch {
+    res = errorPage();
   }
-  return withSecurityHeaders(await publicRoute(req, env, path), "page");
+  return withSecurityHeaders(res, kind);
 }

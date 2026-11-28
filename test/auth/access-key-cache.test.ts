@@ -77,6 +77,20 @@ describe("verifyAccessToken key cache", () => {
     expect(await verify(host, T0 + 720, "k2")).toBeNull();
   });
 
+  it("gives up on a certs request after 5 seconds and ignores its late answer", { timeout: 20_000 }, async () => {
+    const host = "hang.access.example.com";
+    const started = Date.now();
+    expect(await verify(host, T0)).toBeNull();
+    const elapsed = Date.now() - started;
+    expect(elapsed).toBeGreaterThanOrEqual(4900);
+    expect(elapsed).toBeLessThan(6900);
+    expect(await certsRequests(host)).toBe(1);
+    // The handler answers at 7 s. The abandoned request must not fill the cache when it does.
+    await new Promise((resolve) => setTimeout(resolve, Math.max(0, 7500 - (Date.now() - started))));
+    expect(await verify(host, T0 + 30)).toBeNull();
+    expect(await certsRequests(host)).toBe(1);
+  });
+
   it("refuses, and does not throw, when no keys were ever fetched", async () => {
     const host = "down.access.example.com";
     expect(await verify(host, T0)).toBeNull();

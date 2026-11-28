@@ -39,7 +39,7 @@ describe("withSecurityHeaders", () => {
     expect(await res.text()).toBe("hello");
   });
 
-  it.each(["match", "api"] as const)("adds no-store and noindex for %s", (kind) => {
+  it.each(["match", "api", "organizer"] as const)("adds no-store and noindex for %s", (kind) => {
     const res = withSecurityHeaders(new Response("x"), kind);
     expectBaseHeaders(res);
     expectPrivateHeaders(res);
@@ -144,13 +144,18 @@ describe("headers on every route", () => {
     expectPrivateHeaders(res);
   });
 
-  it("an organizer page, a refusal and an unknown path all carry the base headers", async () => {
+  it("an organizer page and its refusal carry no-store and noindex", async () => {
     const ok = await exports.default.fetch(`${ORIGIN}/organizer`, { headers: await accessHeaders(EMAIL) });
     expect(ok.status).toBe(200);
     expectBaseHeaders(ok);
+    expectPrivateHeaders(ok);
     const refused = await exports.default.fetch(`${ORIGIN}/organizer`);
     expect(refused.status).toBe(403);
     expectBaseHeaders(refused);
+    expectPrivateHeaders(refused);
+  });
+
+  it("an unknown path carries the base headers", async () => {
     const missing = await exports.default.fetch(`${ORIGIN}/no-such-page`);
     expect(missing.status).toBe(404);
     expectBaseHeaders(missing);

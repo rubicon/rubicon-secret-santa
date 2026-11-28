@@ -4,6 +4,10 @@ import { normalizeEmail } from "../core/validate";
 const SKEW_SECONDS = 60;
 const KEY_TTL_MS = 10 * 60 * 1000;
 const REFETCH_MIN_INTERVAL_MS = 60 * 1000;
+/** How long one certs request may take before it is abandoned. */
+const FETCH_TIMEOUT_MS = 5000;
+/** How long any one request waits for a certs download, its own or one it joined. */
+const WAIT_MS = 5000;
 
 /** A JWK as published by Access; the workers `JsonWebKey` type has no `kid`. */
 export type AccessJwk = JsonWebKey & { kid?: string };
@@ -132,7 +136,9 @@ const cache = new Map<string, KeyCache>();
 const inFlight = new Map<string, Promise<AccessJwk[]>>();
 
 async function downloadKeys(teamDomain: string): Promise<AccessJwk[]> {
-  const res = await fetch(`https://${teamDomain}/cdn-cgi/access/certs`);
+  const res = await fetch(`https://${teamDomain}/cdn-cgi/access/certs`, {
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+  });
   if (!res.ok) throw new Error(`Access certs request failed with status ${res.status}.`);
   const body: unknown = await res.json();
   const keys =
@@ -145,14 +151,12 @@ async function downloadKeys(teamDomain: string): Promise<AccessJwk[]> {
 }
 
 /**
- * Start a download, or join the one already running. The attempt time is recorded before the
- * request goes out, so the once-a-minute limit also holds while it is in flight and after it fails.
- * A failed download keeps the last good keys (an empty list if there never were any) and never
- * rejects.
+ * Start a download. The caller has checked that none is running. The attempt time is recorded
+ * before the request goes out, so the once-a-minute limit also holds while it is in flight and
+ * after it fails. A failed download keeps the last good keys (an empty list if there never were
+ * any) and never rejects.
  */
 function refresh(teamDomain: string, nowMs: number): Promise<AccessJwk[]> {
-  const pending = inFlight.get(teamDomain);
-  if (pending !== undefined) return pending;
   const entry = cache.get(teamDomain) ?? { keys: [], fetchedAt: -Infinity, attemptedAt: nowMs };
   entry.attemptedAt = nowMs;
   cache.set(teamDomain, entry);
@@ -165,25 +169,50 @@ function refresh(teamDomain: string, nowMs: number): Promise<AccessJwk[]> {
       },
       () => entry.keys,
     )
-    .finally(() => inFlight.delete(teamDomain));
+    .finally(() => {
+      if (inFlight.get(teamDomain) === download) inFlight.delete(teamDomain);
+    });
   inFlight.set(teamDomain, download);
   return download;
 }
 
 /**
+ * Wait for a download, but never longer than this request's own timer. The download may belong
+ * to another request, and if that request is cancelled its promise never settles (workerd tears
+ * down the I/O of a cancelled request). On timeout the download is forgotten, so a later request
+ * may start a new one, and the current keys are used: stale, or empty, which refuses the token.
+ */
+async function awaitBounded(teamDomain: string, download: Promise<AccessJwk[]>): Promise<AccessJwk[]> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const timedOut = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), WAIT_MS);
+  });
+  try {
+    const keys = await Promise.race([download, timedOut]);
+    if (keys !== null) return keys;
+  } finally {
+    clearTimeout(timer);
+  }
+  if (inFlight.get(teamDomain) === download) inFlight.delete(teamDomain);
+  return cache.get(teamDomain)?.keys ?? [];
+}
+
+/**
  * The keys to verify with. Fresh keys (under 10 minutes old) are used as they are unless `kid` is
  * given and missing from them. Otherwise the keys are downloaded again, but at most once a minute
- * per team domain; inside that minute the current keys are used, stale or empty.
+ * per team domain; inside that minute the current keys are used, stale or empty. Concurrent
+ * requests share one download, each waiting at most `WAIT_MS` for it.
  */
 async function keysFor(teamDomain: string, nowMs: number, kid: string | null): Promise<AccessJwk[]> {
   const pending = inFlight.get(teamDomain);
-  if (pending !== undefined) return pending;
+  if (pending !== undefined) return awaitBounded(teamDomain, pending);
   const entry = cache.get(teamDomain);
-  if (entry === undefined) return refresh(teamDomain, nowMs);
-  const fresh = nowMs - entry.fetchedAt < KEY_TTL_MS;
-  if (fresh && (kid === null || entry.keys.some((k) => k.kid === kid))) return entry.keys;
-  if (nowMs - entry.attemptedAt < REFETCH_MIN_INTERVAL_MS) return entry.keys;
-  return refresh(teamDomain, nowMs);
+  if (entry !== undefined) {
+    const fresh = nowMs - entry.fetchedAt < KEY_TTL_MS;
+    if (fresh && (kid === null || entry.keys.some((k) => k.kid === kid))) return entry.keys;
+    if (nowMs - entry.attemptedAt < REFETCH_MIN_INTERVAL_MS) return entry.keys;
+  }
+  return awaitBounded(teamDomain, refresh(teamDomain, nowMs));
 }
 
 /**
