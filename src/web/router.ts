@@ -1,52 +1,47 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { verifyAccessToken } from "../auth/access-jwt";
 import { authorizeOrganizer, type Caller } from "../core/authz";
+import type { Caps } from "../core/caps";
 import { hashToken, parseMatchFragment } from "../core/token";
+import { MAX_NAME_LENGTH, validateDraft } from "../core/validate";
 import { parseConfig } from "../env";
-import { drawingStub } from "../objects/drawing";
-import { checkStateChange, withSecurityHeaders, type ResponseKind } from "./security";
+import { RETENTION_MS, drawingStub, type CreateResult, type OrganizerView } from "../objects/drawing";
+import { organizerStub } from "../objects/organizer";
+import { registryStub } from "../objects/registry";
+import { htmlResponse } from "./html";
+import * as pages from "./pages";
+import { checkStateChange, csrfToken, withSecurityHeaders, type ResponseKind } from "./security";
 
-const HTML = { "Content-Type": "text/html; charset=utf-8" };
 const JSON_TYPE = { "Content-Type": "application/json" };
 
 /** A request body larger than this cannot be a match fragment. */
 const MAX_API_BODY = 1024;
 
-function html(body: string, status = 200): Response {
-  return new Response(`<!doctype html>\n<html lang="en">\n<meta charset="utf-8">\n${body}\n</html>\n`, {
-    status,
-    headers: HTML,
-  });
-}
+/** A drawing id as `DurableObjectId.toString()` writes it. */
+const DRAWING_ID = "[0-9a-f]{64}";
+const DRAWING_PAGE = new RegExp(`^/organizer/drawings/(${DRAWING_ID})$`);
+const DRAWING_ACTION = new RegExp(`^/organizer/drawings/(${DRAWING_ID})/(draw|resend|delete)$`);
+const PERSON_DELETE = /^\/organizer\/people\/(\d{1,15})\/delete$/;
 
 function json(value: unknown, status: number): Response {
   return new Response(JSON.stringify(value), { status, headers: JSON_TYPE });
 }
 
-const notFoundPage = (): Response => html("<title>Not found</title>\n<h1>Not found</h1>", 404);
+function redirect(path: string): Response {
+  return new Response(null, { status: 303, headers: { Location: path } });
+}
 
-/** Any unexpected error. It carries no detail of the error or the request. */
-const errorPage = (): Response =>
-  html("<title>Something went wrong</title>\n<h1>Something went wrong</h1>\n<p>Please try again later.</p>", 500);
+/** The configured display name. Read without parseConfig, so error pages render with a broken config. */
+function appNameOf(env: Env): string {
+  const name = typeof env?.APP_NAME === "string" ? env.APP_NAME.trim() : "";
+  return name.length > 0 ? name : "Secret Santa";
+}
 
-/** The one refusal for organizer paths. It names no one and echoes nothing from the request. */
-const forbiddenPage = (): Response =>
-  html("<title>Not allowed</title>\n<h1>Not allowed</h1>\n<p>This page is only for signed-in organizers.</p>", 403);
+const notFound = (env: Env): Response => htmlResponse(pages.notFoundPage(appNameOf(env)), 404);
+const forbidden = (env: Env): Response => htmlResponse(pages.forbiddenPage(appNameOf(env)), 403);
 
 /** Every failure of the match API, whatever the cause, is this exact response (spec section 8). */
 const matchNotFound = (): Response => json({ error: "not_found" }, 404);
-
-// Minimal pages; Task 14 replaces their content through the shared layout.
-const homePage = (): Response =>
-  html(
-    '<title>Secret Santa</title>\n<h1>Secret Santa</h1>\n<p><a href="/organizer">Organizer sign-in</a> · <a href="/privacy">Privacy</a></p>',
-  );
-const privacyPage = (): Response => html('<title>Privacy</title>\n<h1>Privacy</h1>\n<p><a href="/">Home</a></p>');
-const matchShell = (): Response => html("<title>Your match</title>\n<h1>Your match</h1>");
-const organizerHome = (): Response =>
-  html(
-    '<title>Organizer</title>\n<h1>Organizer</h1>\n<p>You are signed in.</p>\n<p><a href="/">Home</a> · <a href="/privacy">Privacy</a></p>',
-  );
 
 function isOrganizerPath(path: string): boolean {
   return path === "/organizer" || path.startsWith("/organizer/");
@@ -72,11 +67,30 @@ async function signedInOrganizer(req: Request, env: Env): Promise<Caller | null>
   }
 }
 
+interface OrganizerContext {
+  env: Env;
+  caller: Caller;
+  appName: string;
+  /** The form token for every form on the page. */
+  csrf: string;
+}
+
+function field(fd: FormData, key: string): string {
+  const value = fd.get(key);
+  return typeof value === "string" ? value : "";
+}
+
+/** The signed-in organizer acting only as an organizer: admin powers are not used. */
+function asOrganizer(caller: Caller): Caller {
+  return { email: caller.email, isAdmin: false };
+}
+
 async function organizer(req: Request, env: Env, path: string): Promise<Response> {
   const caller = await signedInOrganizer(req, env);
-  if (caller === null) return forbiddenPage();
-  const method = req.method;
-  if (method !== "GET" && method !== "HEAD") {
+  if (caller === null) return forbidden(env);
+  const read = req.method === "GET" || req.method === "HEAD";
+  let fd: FormData | null = null;
+  if (!read) {
     // Every organizer request that is not a read must be a same-origin POST with the form token.
     let allowed = false;
     try {
@@ -84,13 +98,363 @@ async function organizer(req: Request, env: Env, path: string): Promise<Response
     } catch {
       allowed = false;
     }
-    if (!allowed) return forbiddenPage();
-    // No organizer actions exist yet; Task 14 adds them here.
-    return notFoundPage();
+    if (!allowed) return forbidden(env);
+    fd = await req.formData();
   }
-  if (path === "/organizer") return organizerHome();
-  return notFoundPage();
+  let csrf = "";
+  try {
+    csrf = await csrfToken(env.CSRF_SECRET, caller.email);
+  } catch {
+    // No usable secret: the forms render, and checkStateChange refuses every submission.
+  }
+  const ctx: OrganizerContext = { env, caller, appName: appNameOf(env), csrf };
+
+  switch (path) {
+    case "/organizer":
+      return read ? dashboard(ctx) : notFound(env);
+    case "/organizer/profile":
+      return fd === null ? profile(ctx) : saveProfile(ctx, fd);
+    case "/organizer/people":
+      return fd === null ? people(ctx) : addPerson(ctx, fd);
+    case "/organizer/drawings/new":
+      return read ? newDrawing(ctx) : notFound(env);
+    case "/organizer/drawings":
+      // A route that only accepts a form submission refuses a read, as Task 13 refuses a state
+      // change sent with the wrong method.
+      return fd === null ? forbidden(env) : createDrawing(ctx, fd);
+  }
+  const person = PERSON_DELETE.exec(path);
+  if (person !== null) {
+    if (fd === null) return forbidden(env);
+    await organizerStub(env, caller.email).removePerson(Number(person[1]));
+    return redirect("/organizer/people");
+  }
+  const page = DRAWING_PAGE.exec(path);
+  if (page !== null) return read ? drawingPage(ctx, page[1]!) : notFound(env);
+  const action = DRAWING_ACTION.exec(path);
+  if (action !== null) {
+    if (fd === null) return forbidden(env);
+    const id = action[1]!;
+    if (action[2] === "draw") return draw(ctx, id, fd);
+    if (action[2] === "resend") return resend(ctx, id, fd);
+    return deleteDrawing(ctx, id, fd);
+  }
+  return notFound(env);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Profile, dashboard and saved people
+
+async function dashboard(ctx: OrganizerContext): Promise<Response> {
+  const org = organizerStub(ctx.env, ctx.caller.email);
+  const [{ displayName }, drawings] = await Promise.all([org.getProfile(), org.listDrawings()]);
+  // Task 9 M2: the index can hold an entry past its delete_at until the deletion is confirmed.
+  const now = Date.now();
+  return htmlResponse(
+    pages.dashboardPage({
+      appName: ctx.appName,
+      csrf: ctx.csrf,
+      displayName,
+      drawings: drawings.filter((d) => d.deleteAt > now),
+    }),
+  );
+}
+
+async function profile(ctx: OrganizerContext): Promise<Response> {
+  const { displayName } = await organizerStub(ctx.env, ctx.caller.email).getProfile();
+  return htmlResponse(
+    pages.profilePage({ appName: ctx.appName, csrf: ctx.csrf, value: displayName ?? "", errors: new Map() }),
+  );
+}
+
+async function saveProfile(ctx: OrganizerContext, fd: FormData): Promise<Response> {
+  const value = field(fd, "displayName");
+  // Ruling G: setDisplayName returns a result rather than throwing.
+  const result = await organizerStub(ctx.env, ctx.caller.email).setDisplayName(value);
+  if (result.ok) return redirect("/organizer");
+  return htmlResponse(
+    pages.profilePage({
+      appName: ctx.appName,
+      csrf: ctx.csrf,
+      value,
+      errors: new Map([["displayName", result.error]]),
+    }),
+    400,
+  );
+}
+
+async function people(ctx: OrganizerContext, values = { name: "", email: "" }, errors = new Map<string, string>()) {
+  const list = await organizerStub(ctx.env, ctx.caller.email).listPeople();
+  return htmlResponse(
+    pages.peoplePage({ appName: ctx.appName, csrf: ctx.csrf, people: list, values, errors }),
+    errors.size === 0 ? 200 : 400,
+  );
+}
+
+async function addPerson(ctx: OrganizerContext, fd: FormData): Promise<Response> {
+  const values = { name: field(fd, "name"), email: field(fd, "email") };
+  const name = values.name.trim();
+  // A saved person becomes a participant, whose name the create form limits the same way.
+  if (name.length === 0) return people(ctx, values, new Map([["name", "Enter a name."]]));
+  if (name.length > MAX_NAME_LENGTH) {
+    return people(ctx, values, new Map([["name", `The name can be at most ${MAX_NAME_LENGTH} characters.`]]));
+  }
+  const result = await organizerStub(ctx.env, ctx.caller.email).addPerson(name, values.email);
+  if (result.ok) return redirect("/organizer/people");
+  // With the name checked above, every remaining refusal is about the email address.
+  return people(ctx, values, new Map([["email", result.error]]));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Creating a drawing
+
+async function newDrawing(ctx: OrganizerContext): Promise<Response> {
+  const org = organizerStub(ctx.env, ctx.caller.email);
+  const [{ displayName }, saved] = await Promise.all([org.getProfile(), org.listPeople()]);
+  // The display name fills the emails' organizer name, so it is asked for first.
+  if (displayName === null) return redirect("/organizer");
+  return htmlResponse(
+    pages.newDrawingPage({
+      appName: ctx.appName,
+      csrf: ctx.csrf,
+      people: saved,
+      form: pages.emptyDrawingForm(),
+      errors: new Map(),
+    }),
+  );
+}
+
+function capMessage(error: "active_cap" | "daily_cap", caps: Caps): string {
+  return error === "active_cap"
+    ? `You already have ${caps.maxActiveDrawings} active drawings, the most allowed. Delete one before creating another.`
+    : `You have created ${caps.maxDrawingsPerDay} drawings in the last 24 hours, the most allowed. You can create another once a day has passed since the earliest of them.`;
+}
+
+/**
+ * Undo a create whose registry entry was refused (Ruling G): no Drawing may live without a
+ * work-list row. The drawing is purged first; only once it is empty is the organizer's index entry
+ * forgotten, so a failed purge leaves the drawing listed, where the organizer can still delete it.
+ * True when both steps succeeded.
+ */
+export async function rollBackCreate(env: Env, organizerEmail: string, id: string): Promise<boolean> {
+  try {
+    const stub = drawingStub(env, id);
+    if (stub !== null) await stub.purge();
+    await organizerStub(env, organizerEmail).forgetDrawing(id);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The create flow (Ruling G and Task 10), reading every result: the form's own checks and
+ * validateDraft; reserveDrawing; create; registerDrawing; then a 303 to the new drawing.
+ */
+async function createDrawing(ctx: OrganizerContext, fd: FormData): Promise<Response> {
+  const { env, caller } = ctx;
+  const org = organizerStub(env, caller.email);
+  const [{ displayName }, saved, caps] = await Promise.all([
+    org.getProfile(),
+    org.listPeople(),
+    registryStub(env).getCaps(),
+  ]);
+  if (displayName === null) return redirect("/organizer");
+
+  const form = pages.parseDrawingForm(fd, saved);
+  const render = (errors: pages.FieldErrors, status: number, shown = form): Response =>
+    htmlResponse(
+      pages.newDrawingPage({ appName: ctx.appName, csrf: ctx.csrf, people: saved, form: shown, errors }),
+      status,
+    );
+  if (fd.get("more") !== null) return render(new Map(), 200, pages.withMoreRows(form));
+
+  const built = pages.buildDraft(form, saved);
+  const errors = built.errors;
+  for (const e of validateDraft(built.draft, caps.maxParticipants)) {
+    const key = built.keyOf(e.field);
+    if (!errors.has(key)) errors.set(key, e.message);
+  }
+  if (errors.size > 0) return render(errors, 400);
+
+  // One clock reading: delete_at is fixed here and passed to every object that stores it.
+  const now = Date.now();
+  const deleteAt = now + RETENTION_MS;
+  const id = env.DRAWING.newUniqueId().toString();
+  const name = built.draft.name.trim();
+  const formError = (message: string, status: number) => render(new Map([["form", message]]), status);
+
+  const reserved = await org.reserveDrawing({ id, name, createdAt: now, deleteAt }, caps);
+  if (!reserved.ok) return formError(capMessage(reserved.error, caps), 400);
+
+  const stub = drawingStub(env, id)!;
+  let created: CreateResult | null;
+  try {
+    created = await stub.create({ draft: built.draft, organizer: caller.email, organizerName: displayName, caps, now });
+  } catch {
+    // The call may have completed before it failed, so the drawing may exist: it is not forgotten,
+    // and it still gets its work-list row below.
+    created = null;
+  }
+  if (created !== null && !created.ok) {
+    // Nothing was stored, so the reservation is released (its creation still counts toward the
+    // daily cap, as forgetDrawing documents).
+    try {
+      await org.forgetDrawing(id);
+    } catch {
+      // The entry points at an empty object; the organizer's list shows it until it expires.
+    }
+    return formError("The drawing could not be created, so nothing was saved. Check the details and submit the form again.", 400);
+  }
+
+  let registered = false;
+  try {
+    registered = (await registryStub(env).registerDrawing({ id, name, organizer: caller.email, createdAt: now, deleteAt })).ok;
+  } catch {
+    registered = false;
+  }
+  if (!registered) {
+    const undone = await rollBackCreate(env, caller.email, id);
+    return formError(
+      undone
+        ? "The drawing could not be saved, so nothing was created. Submit the form again."
+        : "The drawing could not be saved. Check your drawings list before creating it again.",
+      500,
+    );
+  }
+  if (created === null) {
+    return formError(
+      "We could not confirm that the drawing was created. If it was, it is on your drawings list; check there before creating it again.",
+      500,
+    );
+  }
+  return redirect(`/organizer/drawings/${id}`);
+}
+
+// ---------------------------------------------------------------------------------------------
+// One drawing
+
+type Loaded = { as: "organizer" | "admin"; view: OrganizerView } | null;
+
+/**
+ * The drawing as this caller may see it. The Drawing object itself decides: first as the caller's
+ * own drawing; only if it is not, and the caller is the admin, with admin powers (Ruling O).
+ */
+async function loadDrawing(env: Env, caller: Caller, id: string): Promise<Loaded> {
+  const stub = drawingStub(env, id);
+  if (stub === null) return null;
+  const own = await stub.organizerView(asOrganizer(caller));
+  if (own.kind === "view") return { as: "organizer", view: own };
+  if (!caller.isAdmin) return null;
+  const any = await stub.organizerView(caller);
+  return any.kind === "view" ? { as: "admin", view: any } : null;
+}
+
+function renderOwnView(ctx: OrganizerContext, id: string, view: OrganizerView, notice?: pages.Notice): string {
+  // The draw's idempotency key is made when the page renders, so a double click or a retried
+  // submission of this page carries the same key and never draws twice.
+  return pages.drawingPage({ appName: ctx.appName, csrf: ctx.csrf, id, view, drawKey: crypto.randomUUID(), notice });
+}
+
+async function drawingPage(ctx: OrganizerContext, id: string): Promise<Response> {
+  const loaded = await loadDrawing(ctx.env, ctx.caller, id);
+  if (loaded === null) return notFound(ctx.env);
+  if (loaded.as === "organizer") return htmlResponse(renderOwnView(ctx, id, loaded.view));
+  // Ruling O: name, dates and Delete now only. The view has no created date; delete_at is fixed at
+  // created_at + RETENTION_MS (Delete now changes only the registry's copy), so it is derived.
+  return htmlResponse(
+    pages.adminDrawingPage({
+      appName: ctx.appName,
+      csrf: ctx.csrf,
+      id,
+      name: loaded.view.name,
+      createdAt: loaded.view.deleteAt - RETENTION_MS,
+      deleteAt: loaded.view.deleteAt,
+    }),
+  );
+}
+
+/** Re-render the organizer's own drawing page with a message, or 404 when it is not theirs. */
+async function ownViewWith(ctx: OrganizerContext, id: string, notice: pages.Notice, status: number): Promise<Response> {
+  const view = await drawingStub(ctx.env, id)!.organizerView(asOrganizer(ctx.caller));
+  if (view.kind !== "view") return notFound(ctx.env);
+  return htmlResponse(renderOwnView(ctx, id, view, notice), status);
+}
+
+const IMPOSSIBLE =
+  "The exclusions make a draw impossible: no assignment satisfies all of them, so nothing was drawn. Exclusions cannot be changed once a drawing exists. Delete this drawing and create it again with fewer exclusions.";
+const UNDECIDED =
+  "The draw stopped before it could find an assignment that fits these exclusions, so nothing was drawn. That does not prove a draw is impossible, but drawing again may stop the same way. Fewer exclusions make a draw far more likely to finish: delete this drawing and create it again with fewer of them.";
+const BUSY =
+  "Nothing was drawn: the drawing is busy with another change, or it has already been drawn. Reload the page to see where it stands.";
+
+async function draw(ctx: OrganizerContext, id: string, fd: FormData): Promise<Response> {
+  const stub = drawingStub(ctx.env, id);
+  if (stub === null) return notFound(ctx.env);
+  // Drawing is the organizer's alone: an admin who is not this drawing's organizer cannot draw it.
+  const result = await stub.drawNames(asOrganizer(ctx.caller), field(fd, "key"));
+  switch (result.kind) {
+    case "drawn":
+      return redirect(`/organizer/drawings/${id}`);
+    case "not_found":
+      return notFound(ctx.env);
+    case "impossible":
+      return ownViewWith(ctx, id, { tone: "problem", text: IMPOSSIBLE }, 409);
+    case "undecided":
+      return ownViewWith(ctx, id, { tone: "problem", text: UNDECIDED }, 409);
+    default:
+      return ownViewWith(ctx, id, { tone: "problem", text: BUSY }, 409);
+  }
+}
+
+async function resend(ctx: OrganizerContext, id: string, fd: FormData): Promise<Response> {
+  const raw = field(fd, "target");
+  const everyone = raw === "failed";
+  if (!everyone && !/^\d{1,9}$/.test(raw)) return notFound(ctx.env);
+  const stub = drawingStub(ctx.env, id);
+  if (stub === null) return notFound(ctx.env);
+  const owner = asOrganizer(ctx.caller);
+  const result = await stub.organizerResend(owner, everyone ? "failed_or_uncertain" : { participant: Number(raw) });
+  if (result.kind === "not_found") return notFound(ctx.env);
+  if (result.kind === "limited") {
+    return ownViewWith(
+      ctx,
+      id,
+      { tone: "problem", text: "Nothing was resent: the drawing is busy with another change. Reload the page in a moment." },
+      409,
+    );
+  }
+  const view = await stub.organizerView(owner);
+  if (view.kind !== "view") return notFound(ctx.env);
+  let text: string;
+  if (everyone) {
+    text =
+      result.count === 0
+        ? "No email had failed or was uncertain, so nothing was queued."
+        : "A new email is queued for everyone whose email failed or is uncertain.";
+  } else {
+    const p = view.participants.find((x) => x.id === Number(raw));
+    const who = p === undefined ? "this person" : p.label === null ? p.name : `${p.name} (${p.label})`;
+    text = `A new email to ${who} is queued or already on its way. Their current link keeps working until it is sent.`;
+  }
+  return htmlResponse(renderOwnView(ctx, id, view, { tone: "ok", text }));
+}
+
+async function deleteDrawing(ctx: OrganizerContext, id: string, fd: FormData): Promise<Response> {
+  if (field(fd, "confirm") !== "yes") {
+    const loaded = await loadDrawing(ctx.env, ctx.caller, id);
+    if (loaded === null) return notFound(ctx.env);
+    return htmlResponse(pages.deleteConfirmPage({ appName: ctx.appName, csrf: ctx.csrf, id, name: loaded.view.name }));
+  }
+  const stub = drawingStub(ctx.env, id);
+  if (stub === null) return notFound(ctx.env);
+  // Delete now: the organizer for their own drawings, the admin for any (spec section 11).
+  const result = await stub.deleteNow(ctx.caller);
+  return result === "deleted" ? redirect("/organizer") : notFound(ctx.env);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The link-holder API
 
 async function readFragment(req: Request): Promise<{ drawingId: string; token: string } | null> {
   const text = await req.text();
@@ -154,11 +518,11 @@ async function matchApi(req: Request, env: Env, path: string): Promise<Response>
 }
 
 async function publicRoute(req: Request, env: Env, path: string): Promise<Response> {
-  if (req.method !== "GET" && req.method !== "HEAD") return notFoundPage();
-  if (path === "/") return homePage();
-  if (path === "/privacy") return privacyPage();
+  if (req.method !== "GET" && req.method !== "HEAD") return notFound(env);
+  if (path === "/") return htmlResponse(pages.homePage(appNameOf(env)));
+  if (path === "/privacy") return htmlResponse(pages.privacyPage(appNameOf(env)));
   const asset = await env.ASSETS.fetch(req);
-  if (asset.status === 404) return notFoundPage();
+  if (asset.status === 404) return notFound(env);
   return asset;
 }
 
@@ -169,7 +533,9 @@ async function dispatch(req: Request, env: Env, path: string, kind: ResponseKind
     case "api":
       return matchApi(req, env, path);
     case "match":
-      return req.method === "GET" || req.method === "HEAD" ? matchShell() : notFoundPage();
+      return req.method === "GET" || req.method === "HEAD"
+        ? htmlResponse(pages.matchShell(appNameOf(env)))
+        : notFound(env);
     default:
       return publicRoute(req, env, path);
   }
@@ -195,7 +561,7 @@ export async function route(req: Request, env: Env, _ctx: ExecutionContext): Pro
   try {
     res = await dispatch(req, env, path, kind);
   } catch {
-    res = errorPage();
+    res = htmlResponse(pages.errorPage(appNameOf(env)), 500);
   }
   return withSecurityHeaders(res, kind);
 }

@@ -7,13 +7,20 @@ import { accessHeaders } from "../helpers/access";
 const ORIGIN = "https://santa.example.com";
 const SECRET = "test-csrf-secret";
 const EMAIL = "organizer@example.com";
+// connect-src 'self' lets public/match.js post the fragment to /api/match; without it the fetch
+// falls back to default-src 'none' and is blocked.
 const CSP =
-  "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+  "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
-function expectBaseHeaders(res: Response): void {
+/**
+ * Organizer pages send `same-origin`: under `no-referrer` a browser sends `Origin: null` on a plain
+ * form POST (Fetch Standard, "append a request `Origin` header"), which checkStateChange refuses.
+ * Every other kind, the match page included (spec section 8), sends `no-referrer`.
+ */
+function expectBaseHeaders(res: Response, referrer = "no-referrer"): void {
   expect(res.headers.get("Content-Security-Policy")).toBe(CSP);
   expect(res.headers.get("X-Content-Type-Options")).toBe("nosniff");
-  expect(res.headers.get("Referrer-Policy")).toBe("no-referrer");
+  expect(res.headers.get("Referrer-Policy")).toBe(referrer);
 }
 
 function expectPrivateHeaders(res: Response): void {
@@ -39,9 +46,15 @@ describe("withSecurityHeaders", () => {
     expect(await res.text()).toBe("hello");
   });
 
-  it.each(["match", "api", "organizer"] as const)("adds no-store and noindex for %s", (kind) => {
+  it.each(["match", "api"] as const)("adds no-store and noindex for %s", (kind) => {
     const res = withSecurityHeaders(new Response("x"), kind);
     expectBaseHeaders(res);
+    expectPrivateHeaders(res);
+  });
+
+  it("adds no-store and noindex for organizer pages, with a same-origin referrer policy", () => {
+    const res = withSecurityHeaders(new Response("x"), "organizer");
+    expectBaseHeaders(res, "same-origin");
     expectPrivateHeaders(res);
   });
 
@@ -147,12 +160,30 @@ describe("headers on every route", () => {
   it("an organizer page and its refusal carry no-store and noindex", async () => {
     const ok = await exports.default.fetch(`${ORIGIN}/organizer`, { headers: await accessHeaders(EMAIL) });
     expect(ok.status).toBe(200);
-    expectBaseHeaders(ok);
+    expectBaseHeaders(ok, "same-origin");
     expectPrivateHeaders(ok);
     const refused = await exports.default.fetch(`${ORIGIN}/organizer`);
     expect(refused.status).toBe(403);
-    expectBaseHeaders(refused);
+    expectBaseHeaders(refused, "same-origin");
     expectPrivateHeaders(refused);
+  });
+
+  it.each([
+    ["/style.css", "text/css"],
+    ["/match.js", "javascript"],
+  ])("the static asset %s is served with the base headers", async (path, type) => {
+    const res = await exports.default.fetch(`${ORIGIN}${path}`);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Content-Type")).toContain(type);
+    expectBaseHeaders(res);
+    await res.arrayBuffer();
+  });
+
+  it("a dotfile is not published as an asset", async () => {
+    const res = await exports.default.fetch(`${ORIGIN}/.gitkeep`);
+    expect(res.status).toBe(404);
+    expectBaseHeaders(res);
+    await res.arrayBuffer();
   });
 
   it("an unknown path carries the base headers", async () => {

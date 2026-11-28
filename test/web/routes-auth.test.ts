@@ -26,6 +26,8 @@ async function organizerPost(
     method,
     headers: { ...(await accessHeaders(ORGANIZER)), ...headers },
     body: new URLSearchParams(fields),
+    // A form handler answers 303; the test reads that answer, not the page it points to.
+    redirect: "manual",
   });
 }
 
@@ -153,12 +155,40 @@ describe("no personal data in URLs", () => {
     expect(SAFE_URL.test("/organizer?email=x")).toBe(false);
   });
 
-  it("every href and form action on the organizer pages is free of personal data", async () => {
-    const pages = ["/organizer"];
-    for (const path of pages) {
+  it("every href and form action on every page is free of personal data", async () => {
+    // Data on every page: a display name, a saved person and a drawing, each with an email.
+    const csrf = await csrfToken(env.CSRF_SECRET, ORGANIZER);
+    expect((await organizerPost("/organizer/profile", { csrf, displayName: "Pat Organizer" })).status).toBe(303);
+    expect((await organizerPost("/organizer/people", { csrf, name: "Marisol Fenwick", email: "marisol@example.com" })).status).toBe(303);
+    const created = await organizerPost("/organizer/drawings", {
+      csrf,
+      name: "Winter exchange",
+      rows: "3",
+      xrows: "1",
+      "p-0-name": "Alderney Quist",
+      "p-0-email": "alderney@example.com",
+      "p-1-name": "Bramwell Ostrander",
+      "p-1-email": "bramwell@example.com",
+      "p-2-name": "Calloway Pirtle",
+      "p-2-email": "calloway@example.com",
+    });
+    expect(created.status).toBe(303);
+    const drawingPath = created.headers.get("Location")!;
+
+    const organizerPages = ["/organizer", "/organizer/profile", "/organizer/people", "/organizer/drawings/new", drawingPath];
+    const bodies: string[] = [];
+    for (const path of organizerPages) {
       const res = await get(path, await accessHeaders(ORGANIZER));
       expect(res.status).toBe(200);
-      const found = urls(await res.text());
+      bodies.push(await res.text());
+    }
+    const confirm = await organizerPost(`${drawingPath}/delete`, { csrf });
+    expect(confirm.status).toBe(200);
+    bodies.push(await confirm.text());
+    for (const path of ["/", "/privacy", "/m"]) bodies.push(await (await get(path)).text());
+
+    for (const body of bodies) {
+      const found = urls(body);
       expect(found.length).toBeGreaterThan(0);
       for (const url of found) expect(url).toMatch(SAFE_URL);
     }

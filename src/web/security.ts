@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+/**
+ * `connect-src 'self'` lets public/match.js post the fragment to /api/match; without it, fetch
+ * falls back to `default-src 'none'` and is blocked.
+ */
 const CSP =
-  "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+  "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 
 /**
  * `page` is public content. `organizer` pages show names, emails and the form token, so like the
@@ -18,7 +22,11 @@ export function withSecurityHeaders(res: Response, kind: ResponseKind): Response
   const out = new Response(res.body, res);
   out.headers.set("Content-Security-Policy", CSP);
   out.headers.set("X-Content-Type-Options", "nosniff");
-  out.headers.set("Referrer-Policy", "no-referrer");
+  // Organizer pages hold the forms. Under `no-referrer` a browser sends `Origin: null` on a plain
+  // form POST (Fetch Standard, "append a request `Origin` header"), which checkStateChange refuses.
+  // `same-origin` keeps the real Origin on the app's own forms and still sends no referrer to any
+  // other site. Every other kind, the match page included (spec section 8), sends none at all.
+  out.headers.set("Referrer-Policy", kind === "organizer" ? "same-origin" : "no-referrer");
   if (kind !== "page") {
     out.headers.set("Cache-Control", "no-store");
     out.headers.set("X-Robots-Tag", "noindex");
