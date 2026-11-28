@@ -296,7 +296,7 @@ describe("self-resend and the link rules", () => {
     expect(await stub.lookupMatch(fresh)).toEqual(NOT_FOUND);
   });
 
-  it("on an unknown resend keeps both links, and the next successful resend leaves exactly one", async () => {
+  it("on an unknown resend keeps both links; a self-resend from the uncertain link makes it the live one (Ruling R)", async () => {
     const { stub } = await settled();
     const old = await liveHash(stub, 1);
     expect(await stub.selfResend(old, Date.now())).toEqual({ kind: "queued" });
@@ -307,17 +307,56 @@ describe("self-resend and the link rules", () => {
     expect(await stub.lookupMatch(old)).toMatchObject({ kind: "match" });
     expect(await stub.lookupMatch(uncertain)).toMatchObject({ kind: "match" });
 
+    // Presenting the uncertain link proves its email arrived: it becomes live, the older live link
+    // is voided, and the page's "keeps working" is true.
     expect(await stub.selfResend(uncertain, Date.now())).toEqual({ kind: "queued" });
     const fresh = await pendingHash(stub, 1);
-    // The uncertain link was the pending one, and it is replaced; the older live link stays.
-    expect(await stub.lookupMatch(uncertain)).toEqual(NOT_FOUND);
-    expect(await stub.lookupMatch(old)).toMatchObject({ kind: "match" });
+    expect(await stub.lookupMatch(uncertain)).toMatchObject({ kind: "match" });
+    expect(await stub.lookupMatch(old)).toEqual(NOT_FOUND);
+    expect(await liveHash(stub, 1)).toBe(uncertain);
+    await expectInvariants(stub);
 
     await runDurableObjectAlarm(stub);
 
     expect(await linksOf(stub, 1)).toEqual([expect.objectContaining({ hash: fresh, state: "live" })]);
     expect(await stub.lookupMatch(fresh)).toMatchObject({ kind: "match" });
-    expect(await stub.lookupMatch(old)).toEqual(NOT_FOUND);
+    expect(await stub.lookupMatch(uncertain)).toEqual(NOT_FOUND);
+  });
+
+  it("a self-resend from the uncertain link keeps that link working when the new email fails (Ruling R)", async () => {
+    const { stub } = await settled();
+    const old = await liveHash(stub, 1);
+    expect(await stub.selfResend(old, Date.now())).toEqual({ kind: "queued" });
+    const uncertain = await pendingHash(stub, 1);
+    await finish(stub, (await latest(stub, 1)).id, { state: "unknown" });
+
+    expect(await stub.selfResend(uncertain, Date.now())).toEqual({ kind: "queued" });
+    expect(await stub.lookupMatch(uncertain)).toMatchObject({ kind: "match" });
+    const fresh = await pendingHash(stub, 1);
+
+    await finish(stub, (await latest(stub, 1)).id, { state: "failed", code: "E_X" });
+
+    expect(await stub.lookupMatch(uncertain)).toMatchObject({ kind: "match" });
+    expect(await stub.lookupMatch(fresh)).toEqual(NOT_FOUND);
+    expect(await linksOf(stub, 1)).toEqual([expect.objectContaining({ hash: uncertain, state: "live" })]);
+    await expectInvariants(stub);
+  });
+
+  it("an organizer resend after an unknown resend replaces the uncertain link and keeps the live one (Ruling R)", async () => {
+    const { stub, owner } = await settled();
+    const old = await liveHash(stub, 1);
+    expect(await stub.selfResend(old, Date.now())).toEqual({ kind: "queued" });
+    const uncertain = await pendingHash(stub, 1);
+    await finish(stub, (await latest(stub, 1)).id, { state: "unknown" });
+
+    expect(await stub.organizerResend(owner, { participant: 1 })).toEqual({ kind: "queued", count: 1 });
+
+    const fresh = await pendingHash(stub, 1);
+    expect(fresh).not.toBe(uncertain);
+    expect(await stub.lookupMatch(uncertain)).toEqual(NOT_FOUND);
+    expect(await stub.lookupMatch(old)).toMatchObject({ kind: "match" });
+    expect(await liveHash(stub, 1)).toBe(old);
+    await expectInvariants(stub);
   });
 
   it("keeps an uncertain link when the participant has no other link, until a newer email is sent", async () => {

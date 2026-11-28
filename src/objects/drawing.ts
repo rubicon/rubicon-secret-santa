@@ -417,7 +417,8 @@ export class Drawing extends DurableObject<Env> {
    * the window pruned in the same write, and before anything is queued. Every accepted request is
    * logged, including one that coalesces onto an email already queued. The record is queued with
    * `next_at` set, which marks it as not to be reserved against the organizer email cap: it is
-   * participant-triggered.
+   * participant-triggered. A request from a `pending` link whose email ended `unknown` first makes
+   * that link the live one (Ruling R).
    */
   async selfResend(tokenHash: string, now: number): Promise<SelfResendResult> {
     if (await this.expireIfDue(Date.now())) return { kind: "not_found" };
@@ -435,8 +436,8 @@ export class Drawing extends DurableObject<Env> {
       if (m === null || m.drawn !== 1) return { kind: "not_found" };
       const sql = this.ctx.storage.sql;
       const link = sql
-        .exec<{ participant: number }>(
-          "SELECT participant FROM links WHERE hash = ? AND state IN ('live', 'pending')",
+        .exec<{ id: number; participant: number; state: string; send_state: string | null }>(
+          "SELECT l.id, l.participant, l.state, s.state AS send_state FROM links l LEFT JOIN sends s ON s.id = l.send_id WHERE l.hash = ? AND l.state IN ('live', 'pending')",
           tokenHash,
         )
         .toArray()[0];
@@ -462,6 +463,14 @@ export class Drawing extends DurableObject<Env> {
         return { kind: "limited" };
       }
       sql.exec("INSERT INTO resend_log (participant, at) VALUES (?, ?)", link.participant, now);
+      if (link.state === "pending" && link.send_state === "unknown") {
+        // Ruling R: the holder of a link whose email ended `unknown` proves that email arrived. The
+        // link becomes the live one and the older live link is voided, as a `sent` outcome would do,
+        // so the link in hand keeps working until a newer email is sent. Only links change: the
+        // record stays `unknown`, so the organizer's view is unchanged (Ruling K).
+        sql.exec("DELETE FROM links WHERE participant = ? AND id != ?", link.participant, link.id);
+        sql.exec("UPDATE links SET state = 'live' WHERE id = ?", link.id);
+      }
       this.queueResend(m.version, link.participant, token, hash, "self", now);
       return { kind: "queued" };
     });
