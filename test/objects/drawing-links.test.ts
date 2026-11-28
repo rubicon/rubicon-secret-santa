@@ -801,12 +801,61 @@ describe("organizer-facing delivery ignores self-resends", () => {
         )
         .one(),
     );
-    expect(row).toEqual({ id: selfRow.id, origin: "organizer", next_at: null });
+    // A takeover rewrites only origin: the email is already counted against the self caps.
+    expect(row).toEqual({ id: selfRow.id, origin: "organizer", next_at: selfRow.next_at });
     // Participant 1's draw email was sent, so their row stays sent (Ruling K: any sent row).
     expect((await view(stub, owner)).participants[0]).toMatchObject({ delivery: "sent" });
     await runUntilQuiet(stub);
-    // The organizer-triggered email is reserved against the organizer cap.
-    expect(await emailUsage(owner.email)).toBe(usage + 1);
+    expect(await latest(stub, 1)).toMatchObject({ id: selfRow.id, state: "sent" });
+    expect(await emailUsage(owner.email)).toBe(usage);
+  });
+
+  it("never fails a queued self-resend when an organizer at the cap resends the same participant", async () => {
+    const owner = organizer();
+    const { stub } = await settled(DEFAULT_CAPS, owner);
+    const used = await emailUsage(owner.email);
+    expect(await organizerStub(env, owner.email).reserveEmails(300 - used, Date.now(), 300)).toBe(true);
+    expect(await stub.selfResend(await liveHash(stub, 1), Date.now())).toEqual({ kind: "queued" });
+    const selfRow = await latest(stub, 1);
+
+    expect(await stub.organizerResend(owner, { participant: 1 })).toEqual({ kind: "queued", count: 1 });
+    await runUntilQuiet(stub);
+
+    expect(await santaRows(stub, 1)).toHaveLength(2);
+    expect(await latest(stub, 1)).toMatchObject({ id: selfRow.id, state: "sent", code: null, origin: "organizer" });
+    expect(await emailUsage(owner.email)).toBe(300);
+  });
+
+  it("keeps an uncertain participant's row unchanged through their own self-resends, at every step", async () => {
+    const owner = organizer();
+    const { stub } = await drawn(DEFAULT_CAPS, owner);
+    await finish(stub, (await latest(stub, 1)).id, { state: "unknown" });
+    await runUntilQuiet(stub);
+    const before = await view(stub, owner);
+    expect(before.participants[0]).toMatchObject({ delivery: "uncertain", failure: null });
+    const hash = await liveHash(stub, 1);
+
+    // No organizerResend between the steps: it would take the self row over.
+    expect(await stub.selfResend(hash, Date.now())).toEqual({ kind: "queued" });
+    expect(await latest(stub, 1)).toMatchObject({ origin: "self", state: "pending" });
+    expect(await view(stub, owner)).toEqual(before);
+
+    const first = await latest(stub, 1);
+    await setSending(stub, first.id);
+    expect(await view(stub, owner)).toEqual(before);
+
+    await runInDurableObject(stub, (instance: Drawing) => {
+      instance.recordOutcome(first.id, { state: "failed", code: "E_X" }, Date.now());
+    });
+    expect(await latest(stub, 1)).toMatchObject({ state: "failed" });
+    expect(await view(stub, owner)).toEqual(before);
+
+    expect(await stub.selfResend(hash, Date.now())).toEqual({ kind: "queued" });
+    await finish(stub, (await latest(stub, 1)).id, { state: "unknown" });
+    expect(await latest(stub, 1)).toMatchObject({ origin: "self", state: "unknown" });
+    expect(await view(stub, owner)).toEqual(before);
+
+    expect(await selectedCount(stub, owner)).toBe(1);
   });
 });
 
@@ -836,4 +885,30 @@ describe("self-resend caps fail closed", () => {
       expect(logged).toBe(0);
     });
   }
+});
+
+describe("the origin column", () => {
+  it("rejects a Santa row without an origin, and an organizer-addressed row with one", async () => {
+    const { stub } = await drawn();
+    const errors = await runInDurableObject(stub, (_i, state) => {
+      const sql = state.storage.sql;
+      const attempt = (statement: string): string | null => {
+        try {
+          sql.exec(statement);
+          return null;
+        } catch (err) {
+          return err instanceof Error ? err.message : String(err);
+        }
+      };
+      return [
+        attempt("INSERT INTO sends (kind, participant, version, state) VALUES ('santa', 1, 1, 'pending')"),
+        attempt("INSERT INTO sends (kind, participant, version, state, origin) VALUES ('draw_private', NULL, 1, 'pending', 'draw')"),
+        attempt("INSERT INTO sends (kind, participant, version, state, origin) VALUES ('all_sent', NULL, 1, 'pending', 'organizer')"),
+        attempt("UPDATE sends SET origin = NULL WHERE kind = 'santa'"),
+      ];
+    });
+    for (const message of errors) expect(message).toMatch(/CHECK constraint failed/);
+    // Nothing was written by the refused statements.
+    expect((await sends(stub)).map((r) => [r.kind, r.origin])).toEqual(PEOPLE.map(() => ["santa", "draw"]));
+  });
 });

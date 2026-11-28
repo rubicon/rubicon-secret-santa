@@ -106,8 +106,9 @@ const SCHEMA = [
   "CREATE TABLE IF NOT EXISTS participants (id INTEGER PRIMARY KEY, name TEXT, label TEXT, email TEXT UNIQUE)",
   "CREATE TABLE IF NOT EXISTS exclusions (a INTEGER, b INTEGER)",
   "CREATE TABLE IF NOT EXISTS assignment (giver INTEGER PRIMARY KEY REFERENCES participants(id), recipient INTEGER REFERENCES participants(id))",
-  // origin: who triggered a Santa record. Organizer-addressed records leave it NULL.
-  "CREATE TABLE IF NOT EXISTS sends (id INTEGER PRIMARY KEY, kind TEXT CHECK (kind IN ('santa', 'draw_private', 'all_sent')), participant INTEGER, version INTEGER, state TEXT, code TEXT, attempts INTEGER DEFAULT 0, next_at INTEGER, token TEXT, origin TEXT CHECK (origin IN ('draw', 'organizer', 'self')))",
+  // origin: who triggered a Santa record; required on Santa records and NULL on organizer-addressed
+  // ones, so a Santa insert that forgets it fails instead of dropping out of organizer status.
+  "CREATE TABLE IF NOT EXISTS sends (id INTEGER PRIMARY KEY, kind TEXT CHECK (kind IN ('santa', 'draw_private', 'all_sent')), participant INTEGER, version INTEGER, state TEXT, code TEXT, attempts INTEGER DEFAULT 0, next_at INTEGER, token TEXT, origin TEXT CHECK (origin IN ('draw', 'organizer', 'self')), CHECK ((kind = 'santa') = (origin IS NOT NULL)))",
   "CREATE TABLE IF NOT EXISTS links (id INTEGER PRIMARY KEY, participant INTEGER REFERENCES participants(id), hash TEXT UNIQUE, state TEXT CHECK (state IN ('live', 'pending')), send_id INTEGER)",
   "CREATE TABLE IF NOT EXISTS resend_log (participant INTEGER, at INTEGER)",
 ];
@@ -879,10 +880,12 @@ export class Drawing extends DurableObject<Env> {
    * open record.
    *
    * `origin` (Ruling K): an organizer resend that coalesces onto a `pending` or `sending`
-   * self-resend takes it over as `organizer`. A pending one is set back to next_at NULL, so it is
-   * reserved against the organizer cap and is due at once (any retry backoff it was waiting out is
-   * dropped). A self-resend that coalesces onto an organizer record leaves it `organizer`. A
-   * rotation keeps the record's `attempts`, so a coalesced request inherits its remaining retries.
+   * self-resend takes it over, so it shows on the organizer's status row. The takeover rewrites only
+   * `origin` to `organizer` and leaves `next_at` unchanged: it never re-reserves the email against
+   * the organizer cap, because the email is already counted against the self-resend caps and the
+   * organizer's request adds no email. A self-resend that coalesces onto an organizer record leaves
+   * it `organizer`. A rotation keeps the record's `attempts`, so a coalesced request inherits its
+   * remaining retries.
    */
   private queueResend(
     version: number,
@@ -895,13 +898,10 @@ export class Drawing extends DurableObject<Env> {
     const sql = this.ctx.storage.sql;
     const latest = this.latestSanta(version, participant);
     if (origin === "organizer" && latest !== undefined && (latest.state === "sending" || latest.state === "pending")) {
-      // The organizer asked for this email, so it becomes theirs and shows on their status row. A
-      // pending one is also reserved against the organizer cap (next_at NULL); one in flight
-      // already left without a reservation.
-      sql.exec(
-        "UPDATE sends SET origin = 'organizer', next_at = CASE WHEN state = 'pending' THEN NULL ELSE next_at END WHERE id = ? AND origin = 'self'",
-        latest.id,
-      );
+      // The organizer asked for this email, so it becomes theirs and shows on their status row.
+      // Only origin changes: next_at is left as it is, so the email is never reserved against the
+      // organizer cap a second time; it is already counted against the self-resend caps.
+      sql.exec("UPDATE sends SET origin = 'organizer' WHERE id = ? AND origin = 'self'", latest.id);
     }
     if (latest?.state === "sending") return;
     if (latest?.state === "pending") {
