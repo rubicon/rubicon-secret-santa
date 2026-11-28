@@ -93,13 +93,14 @@ export function layout(o: LayoutOptions): string {
 ${o.script === undefined ? "" : html`<script src="${o.script}" defer></script>`}
 </head>
 <body>
+<a class="jump-to-content" href="#main">Skip to content</a>
 <header class="masthead">
 <div class="masthead-inner">
 <a class="wordmark" href="/">${o.appName}</a>
 ${navLinks(o.nav ?? "public")}
 </div>
 </header>
-<main class="sheet">
+<main class="sheet" id="main">
 ${o.main}
 </main>
 <footer class="colophon">

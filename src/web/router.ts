@@ -292,8 +292,8 @@ async function createDrawing(ctx: OrganizerContext, fd: FormData): Promise<Respo
   try {
     created = await stub.create({ draft: built.draft, organizer: caller.email, organizerName: displayName, caps, now });
   } catch {
-    // The call may have completed before it failed, so the drawing may exist: it is not forgotten,
-    // and it still gets its work-list row below.
+    // The call may have completed before it failed, so the drawing may exist. It is registered
+    // below before anything else, so it is never live without a work-list row, then rolled back.
     created = null;
   }
   if (created !== null && !created.ok) {
@@ -313,18 +313,17 @@ async function createDrawing(ctx: OrganizerContext, fd: FormData): Promise<Respo
   } catch {
     registered = false;
   }
-  if (!registered) {
+  if (!registered || created === null) {
+    // Ruling G: a refused registration must not leave a live drawing without a work-list row.
+    // Ruling P: a create that threw is undone too. It is undrawn and has emailed no one, so purging
+    // it is never worse than "not created". If it did commit, the registry row above still covers it,
+    // and the registry's alarm purges the empty object again and confirms at delete_at.
+    // rollBackCreate keeps the organizer's entry only if the purge itself fails.
     const undone = await rollBackCreate(env, caller.email, id);
     return formError(
       undone
-        ? "The drawing could not be saved, so nothing was created. Submit the form again."
-        : "The drawing could not be saved. Check your drawings list before creating it again.",
-      500,
-    );
-  }
-  if (created === null) {
-    return formError(
-      "We could not confirm that the drawing was created. If it was, it is on your drawings list; check there before creating it again.",
+        ? "The drawing could not be created, so nothing was saved. Submit the form again."
+        : "We could not confirm whether the drawing was created. Check your drawings list before creating it again.",
       500,
     );
   }

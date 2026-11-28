@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The match page (spec section 8). The private link's secret is in the URL fragment, which the
-// browser never sends to the server. This script reads it once, removes it from the address bar
-// and history, and sends it only in the body of a POST to this app. Everything shown is written
-// with textContent, so nothing from a response is ever parsed as HTML.
+// browser never sends to the server. This script reads it once, removes it from the address bar and
+// rewrites this page's session-history entry without it (history.replaceState affects session
+// history only; the browser's own history list may still hold the address as first opened), and
+// sends it only in the body of a POST to this app. Everything shown is written with textContent,
+// so nothing from a response is ever parsed as HTML.
 (function () {
   "use strict";
 
   var fragment = location.hash.length > 1 ? location.hash.slice(1) : "";
   if (location.hash.length > 0) {
-    // Cleared before any request, so the secret is not left in the address bar or history.
+    // Cleared before any request, so the secret is not left in the address bar or session history.
     history.replaceState(null, "", location.pathname);
   }
 

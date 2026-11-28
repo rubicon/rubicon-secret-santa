@@ -5,8 +5,8 @@
  */
 
 :root {
-  --cranberry: #a11d33;
-  --cranberry-deep: #5e0f1d;
+  --accent: #a11d33;
+  --accent-deep: #5e0f1d;
   --spruce: #165c42;
   --spruce-deep: #0b3a29;
   --parchment: #fdf8ec;
@@ -58,12 +58,12 @@ body {
 }
 
 a {
-  color: var(--cranberry);
+  color: var(--accent);
   text-underline-offset: 0.18em;
 }
 
 a:hover {
-  color: var(--cranberry-deep);
+  color: var(--accent-deep);
 }
 
 :focus-visible {
@@ -75,7 +75,7 @@ h1,
 h2 {
   font-family: var(--font-display);
   line-height: 1.2;
-  color: var(--cranberry-deep);
+  color: var(--accent-deep);
 }
 
 h1 {
@@ -93,6 +93,24 @@ code {
   padding: 0 0.25em;
   border-radius: 0.3rem;
   background: var(--parchment-edge);
+}
+
+/* Off screen until it has keyboard focus. */
+
+.jump-to-content {
+  position: absolute;
+  left: 1rem;
+  top: -4rem;
+  z-index: 10;
+  padding: 0.6rem 1rem;
+  border-radius: 0.6rem;
+  background: var(--card);
+  color: var(--accent-deep);
+  font-weight: 700;
+}
+
+.jump-to-content:focus {
+  top: 1rem;
 }
 
 /* Masthead: a band of evergreen with the app's name on a ribbon. */
@@ -117,7 +135,7 @@ code {
   display: inline-block;
   padding: 0.35rem 1.1rem 0.35rem 2.3rem;
   border-radius: 0.5rem 1.6rem 1.6rem 0.5rem;
-  background: var(--cranberry);
+  background: var(--accent);
   color: #fff;
   font-family: var(--font-display);
   font-size: 1.2rem;
@@ -142,7 +160,7 @@ code {
 
 .wordmark:hover {
   color: #fff;
-  background: var(--cranberry-deep);
+  background: var(--accent-deep);
 }
 
 .masthead-links {
@@ -217,7 +235,7 @@ code {
 }
 
 .panel:nth-child(2) {
-  border-top-color: var(--cranberry);
+  border-top-color: var(--accent);
 }
 
 .panel:nth-child(3) {
@@ -265,13 +283,13 @@ code {
 
 .button-main {
   padding: 0.75rem 1.5rem;
-  background: var(--cranberry);
+  background: var(--accent);
   color: #fff;
   box-shadow: 0 0.45rem 1rem rgba(161, 29, 51, 0.28);
 }
 
 .button-main:hover {
-  background: var(--cranberry-deep);
+  background: var(--accent-deep);
   color: #fff;
 }
 
@@ -431,7 +449,7 @@ fieldset.card legend {
   margin-bottom: 0.5rem;
   font-family: var(--font-display);
   font-size: 1.2rem;
-  color: var(--cranberry-deep);
+  color: var(--accent-deep);
 }
 
 .person-row,
@@ -504,7 +522,7 @@ input:not([type="checkbox"]):focus {
 input[type="checkbox"] {
   width: 1.2rem;
   height: 1.2rem;
-  accent-color: var(--cranberry);
+  accent-color: var(--accent);
 }
 
 input[aria-invalid="true"] {
@@ -689,7 +707,7 @@ td form {
   border-radius: 0.6rem 1.4rem;
   border: 2px dashed var(--brass);
   background: var(--parchment);
-  color: var(--cranberry-deep);
+  color: var(--accent-deep);
   font-family: var(--font-display);
   font-size: clamp(1.7rem, 1.3rem + 2vw, 2.4rem);
   font-weight: 700;

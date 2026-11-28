@@ -141,8 +141,9 @@ describe("organizer state changes", () => {
 });
 
 describe("no personal data in URLs", () => {
-  // Ruling D: the brief's pattern, with "." admitted so asset paths pass; "@" and "?" stay barred.
-  const SAFE_URL = /^\/(organizer|privacy|m)?[a-z0-9/_.-]*$/;
+  // Ruling D: the brief's pattern, with "." admitted so asset paths pass, and a bare in-page
+  // fragment (the skip link) admitted; "@" and "?" stay barred.
+  const SAFE_URL = /^(?:\/(organizer|privacy|m)?[a-z0-9/_.-]*|#[a-z0-9_-]+)$/;
 
   function urls(html: string): string[] {
     return [...html.matchAll(/\s(?:href|action)\s*=\s*"([^"]*)"/g)].map((m) => m[1]!);
@@ -153,6 +154,10 @@ describe("no personal data in URLs", () => {
     expect(SAFE_URL.test("/style.css")).toBe(true);
     expect(SAFE_URL.test("/organizer/people/organizer@example.com")).toBe(false);
     expect(SAFE_URL.test("/organizer?email=x")).toBe(false);
+    expect(SAFE_URL.test("#main")).toBe(true);
+    expect(SAFE_URL.test("#organizer@example.com")).toBe(false);
+    expect(SAFE_URL.test("#a?b")).toBe(false);
+    expect(SAFE_URL.test("/organizer#main")).toBe(false);
   });
 
   it("every href and form action on every page is free of personal data", async () => {

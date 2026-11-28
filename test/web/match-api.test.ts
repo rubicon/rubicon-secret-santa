@@ -126,6 +126,10 @@ describe("POST /api/match: one identical not-found for every failure (Review Foc
     for (const body of bodies.slice(1)) {
       expect(await snapshot(await apiPost("/api/match", body))).toEqual(first);
     }
+    // The resend endpoint answers the same three link failures identically (review M10).
+    for (const fragment of [neverExisted, oldFragment, deletedFragment]) {
+      expect(await snapshot(await apiPost("/api/match/resend", JSON.stringify({ fragment })))).toEqual(first);
+    }
   });
 });
 
@@ -197,6 +201,7 @@ describe("public/match.js", () => {
     expect(source.startsWith("// SPDX-License-Identifier: AGPL-3.0-only")).toBe(true);
     expect(source).not.toMatch(/innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval\(|console\./);
     expect(source).toContain("textContent");
+    expect(source).toContain('credentials: "omit"');
     const clear = source.indexOf("history.replaceState");
     const firstFetch = source.indexOf("fetch(");
     expect(clear).toBeGreaterThan(0);

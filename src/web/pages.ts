@@ -111,9 +111,9 @@ export function privacyPage(appName: string): string {
 each other), the exchange date and budget if the organizer set them, the organizer's email address
 and display name, each participant's name, optional label and email address, the exclusions, who
 gives to whom, and a record of each email the app sent for it (whether it was sent, failed or is
-uncertain). A private link's secret is kept only until the email that carries it has been sent
-or has failed; after that, only a one-way hash of it is kept, which cannot be turned back into the
-link. The secret sits after the <code>#</code> of the link's address, a part browsers never send
+uncertain). A private link's secret is kept only until the outcome of the email that carries it
+is recorded (sent, failed or uncertain); after that, only a one-way hash of it remains, which
+cannot be turned back into the link. The secret sits after the <code>#</code> of the link's address, a part browsers never send
 to the server, so it is never in any address the server receives.</p>
 
 <h2>Private mode</h2>
@@ -135,8 +135,11 @@ the Cloudflare account could restore it. The app never uses that recovery featur
 <h2>Saved people and your organizer profile</h2>
 <p>An organizer can keep a list of saved people (a name and an email address each) to pick from
 when making drawings, and has a display name used in emails. These are not part of any drawing,
-so the 90-day rule does not apply to them: they are kept until the organizer removes them, or
-until the admin of this copy of the app deletes the organizer's whole record.</p>
+so the 90-day rule does not apply to them.</p>
+<p>Saved people are kept until the organizer removes them; each one can be removed from the list at any time.
+The organizer's profile, meaning their email address and display name, is
+kept until the person running this copy of the app removes them.
+The display name can be changed but not removed from within the app.</p>
 
 <h2>Copies outside the app</h2>
 <p>The deletion above covers only what the app itself stores. It does not cover emails already
@@ -280,7 +283,7 @@ export function peoplePage(o: {
       : html`<ul class="people-list">${o.people.map(
           (p) => html`<li class="person">
 <span class="person-name">${p.name}</span> <span class="person-email">${p.email}</span>
-<form method="post" action="/organizer/people/${p.id}/delete">${csrfField(o.csrf)}<button type="submit" class="button-small">Remove</button></form>
+<form method="post" action="/organizer/people/${p.id}/delete">${csrfField(o.csrf)}<button type="submit" class="button-small" aria-label="Remove ${p.name}">Remove</button></form>
 </li>`,
         )}</ul>`;
   return organizerPage(
@@ -651,6 +654,9 @@ const FAILURE_TEXT: Record<string, string> = {
   E_ORGANIZER_DAILY_CAP: "your daily email limit was reached",
   E_RELAY_REFUSED: "the address was refused",
   E_BUILD_FAILED: "the email could not be put together",
+  // Spec section 10: tell the organizer to resend later, or that the address is suppressed.
+  E_DAILY_LIMIT_EXCEEDED: "the daily sending limit was reached; resend later",
+  E_RECIPIENT_SUPPRESSED: "this address is suppressed and cannot receive email",
 };
 
 function deliveryCell(delivery: Delivery, failure: string | null): SafeHtml {

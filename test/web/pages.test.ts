@@ -6,6 +6,7 @@ import { DAY_MS, DEFAULT_CAPS } from "../../src/core/caps";
 import { drawingStub } from "../../src/objects/drawing";
 import { organizerStub } from "../../src/objects/organizer";
 import { registryStub } from "../../src/objects/registry";
+import { escapeHtml } from "../../src/web/html";
 import { rollBackCreate, route } from "../../src/web/router";
 import { csrfToken } from "../../src/web/security";
 import { accessHeaders } from "../helpers/access";
@@ -28,15 +29,19 @@ interface CallOptions {
   method?: string;
   /** Form fields; the csrf token and the same-origin header are added. */
   fields?: Record<string, string> | Array<[string, string]>;
+  /** Leave the csrf field out (M1). */
+  noCsrf?: boolean;
+  /** Send this Origin instead of the app's own (M1). */
+  origin?: string;
 }
 
 async function call(email: string, path: string, opts: CallOptions = {}): Promise<Response> {
   const headers: Record<string, string> = { ...(await accessHeaders(email)) };
   let body: URLSearchParams | undefined;
   if (opts.fields !== undefined) {
-    headers.Origin = ORIGIN;
+    headers.Origin = opts.origin ?? ORIGIN;
     body = new URLSearchParams(opts.fields);
-    body.set("csrf", await csrfToken(env.CSRF_SECRET, email));
+    if (opts.noCsrf !== true) body.set("csrf", await csrfToken(env.CSRF_SECRET, email));
   }
   const method = opts.method ?? (opts.fields === undefined ? "GET" : "POST");
   return route(new Request(`${ORIGIN}${path}`, { method, headers, body }), envFor(email), createExecutionContext());
@@ -117,6 +122,24 @@ async function registryRowsFor(email: string): Promise<number> {
   );
 }
 
+/**
+ * Santa send records. Only a draw or a resend adds one; the send alarm, which may fire on its own
+ * during a test, adds only organizer confirmations, so this count is stable between requests.
+ */
+async function sendRows(id: string): Promise<number> {
+  return runInDurableObject(drawingStub(env, id)!, (_i, state) => {
+    const sql = state.storage.sql;
+    if (sql.exec("SELECT 1 FROM sqlite_master WHERE name = 'sends'").toArray().length === 0) return 0;
+    return sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM sends WHERE kind = 'santa'").one().n;
+  });
+}
+
+/** Draw through the drawing page's own form. */
+async function drawnByForm(email: string, id: string): Promise<void> {
+  const key = hidden(await text(email, `/organizer/drawings/${id}`), "key");
+  expect((await call(email, `/organizer/drawings/${id}/draw`, { fields: { key } })).status).toBe(303);
+}
+
 async function ownerView(email: string, id: string) {
   const v = await drawingStub(env, id)!.organizerView({ email, isAdmin: false });
   if (v.kind !== "view") throw new Error("expected a view");
@@ -173,10 +196,21 @@ describe("public pages", () => {
       "Saved people and your organizer profile",
       "Copies outside the app",
       "No ads, analytics or third-party scripts",
-    ].map((heading) => html.indexOf(heading));
+    ].map((heading) => html.indexOf(`<h2>${heading}</h2>`));
     expect(order.every((i) => i >= 0)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
     expect(html).toMatch(/account owner|controls the Cloudflare account/);
+  });
+
+  it("the privacy page claims only what the code does (review I2, M4)", async () => {
+    const html = await (await exports.default.fetch(`${ORIGIN}/privacy`)).text();
+    // No code path deletes an organizer's record, and a display name can be changed, not removed.
+    expect(html).not.toMatch(/whole record/);
+    expect(html).toContain("The display name can be changed but not removed");
+    expect(html).toContain("kept until the person running this copy of the app removes them");
+    expect(html).toContain("Saved people are kept until the organizer removes them");
+    // A raw token is held until its email's outcome is recorded, whatever the outcome.
+    expect(html).toContain("sent, failed or uncertain");
   });
 });
 
@@ -213,6 +247,7 @@ describe("saved people", () => {
     expect(added.headers.get("Location")).toBe("/organizer/people");
     const list = await text(email, "/organizer/people");
     expect(list).toContain("Marisol Fenwick");
+    expect(list).toContain('aria-label="Remove Marisol Fenwick"');
     expect(list).toContain("marisol@example.com");
     const [person] = await organizerStub(env, email).listPeople();
     const removed = await call(email, `/organizer/people/${person!.id}/delete`, { fields: {} });
@@ -423,6 +458,8 @@ describe("the drawing page", () => {
     expect(html).toContain("Assignments are hidden from you in this drawing.");
     expect(html).toContain(`action="/organizer/drawings/${id}/draw"`);
     expect(hidden(html, "key")).toMatch(/^[0-9a-f-]{36}$/);
+    // A fresh key per render (review M10, K2).
+    expect(hidden(await text(email, `/organizer/drawings/${id}`), "key")).not.toBe(hidden(html, "key"));
     expect(html).toContain("Not sent yet");
     expect(html).toContain("Delete now");
     expect(html).not.toContain(`action="/organizer/drawings/${id}/resend"`);
@@ -544,12 +581,41 @@ describe("the admin (Ruling O)", () => {
     expect(html).not.toMatch(/Not sent yet|Resend/);
   });
 
-  it("cannot draw or resend another organizer's drawing, but can delete it", async () => {
+  it("cannot draw another organizer's drawing", async () => {
     const owner = await named(freshOrganizer());
     const id = await created(owner);
-    expect((await call(ADMIN, `/organizer/drawings/${id}/draw`, { fields: { key: "admin-key" } })).status).toBe(404);
+    const res = await call(ADMIN, `/organizer/drawings/${id}/draw`, { fields: { key: crypto.randomUUID() } });
+    expect(res.status).toBe(404);
+    const body = await res.text();
+    for (const p of THREE) {
+      expect(body).not.toContain(p.name);
+      expect(body).not.toContain(p.email);
+    }
     expect((await ownerView(owner, id)).drawn).toBe(false);
-    expect((await call(ADMIN, `/organizer/drawings/${id}/resend`, { fields: { target: "failed" } })).status).toBe(404);
+    expect(await sendRows(id)).toBe(0);
+  });
+
+  it("cannot resend on another organizer's drawn drawing, and sees nothing of it (review I1)", async () => {
+    const owner = await named(freshOrganizer());
+    const id = await created(owner);
+    await drawnByForm(owner, id);
+    const before = await sendRows(id);
+    expect(before).toBeGreaterThan(0);
+    for (const target of ["1", "failed"]) {
+      const res = await call(ADMIN, `/organizer/drawings/${id}/resend`, { fields: { target } });
+      expect(res.status).toBe(404);
+      const body = await res.text();
+      for (const p of THREE) {
+        expect(body).not.toContain(p.name);
+        expect(body).not.toContain(p.email);
+      }
+    }
+    expect(await sendRows(id)).toBe(before);
+  });
+
+  it("can delete another organizer's drawing", async () => {
+    const owner = await named(freshOrganizer());
+    const id = await created(owner);
     const done = await call(ADMIN, `/organizer/drawings/${id}/delete`, { fields: { confirm: "yes" } });
     expect(done.status).toBe(303);
     expect((await drawingStub(env, id)!.organizerView({ email: owner, isAdmin: false })).kind).toBe("not_found");
@@ -608,11 +674,131 @@ describe("every page", () => {
     pages.push(await (await call(email, "/organizer/no-such-page")).text());
     for (const html of pages) {
       expect(html).toContain('<link rel="stylesheet" href="/style.css">');
+      expect(html).toContain('href="#main"');
+      expect(html).toContain('<main class="sheet" id="main">');
       expect(html).not.toMatch(/<style/i);
       expect(html).not.toMatch(/\sstyle\s*=/i);
       expect(html).not.toMatch(/<script(?![^>]*\ssrc="\/match\.js")[^>]*>/i);
       expect(html).not.toMatch(/\son[a-z]+\s*=/i);
       expect(html).not.toMatch(/https?:\/\//i);
     }
+  });
+});
+
+describe("every POST route refuses a missing token or a foreign Origin (review M1)", () => {
+  it("answers 403 and changes nothing", async () => {
+    const email = await named(freshOrganizer(), "Unchanged Name");
+    await call(email, "/organizer/people", { fields: { name: "Marisol Fenwick", email: "marisol@example.com" } });
+    const [person] = await organizerStub(env, email).listPeople();
+    const undrawn = await created(email, { name: "Undrawn" });
+    const drawn = await created(email, { name: "Drawn" });
+    await drawnByForm(email, drawn);
+    const sendsBefore = await sendRows(drawn);
+
+    const routes: Array<[string, Record<string, string> | Array<[string, string]>]> = [
+      ["/organizer/profile", { displayName: "Changed Name" }],
+      ["/organizer/people", { name: "Intruder", email: "intruder@example.com" }],
+      ["/organizer/drawings", drawingFields({ name: "Forged" })],
+      [`/organizer/people/${person!.id}/delete`, {}],
+      [`/organizer/drawings/${undrawn}/draw`, { key: crypto.randomUUID() }],
+      [`/organizer/drawings/${drawn}/resend`, { target: "failed" }],
+      [`/organizer/drawings/${drawn}/resend`, { target: "1" }],
+      [`/organizer/drawings/${undrawn}/delete`, { confirm: "yes" }],
+    ];
+    let checked = 0;
+    for (const [path, fields] of routes) {
+      for (const opts of [{ noCsrf: true }, { origin: "https://evil.example.com" }]) {
+        const res = await call(email, path, { fields, ...opts });
+        expect(res.status, `${path} ${JSON.stringify(opts)}`).toBe(403);
+        await res.arrayBuffer();
+        checked += 1;
+      }
+    }
+    expect(checked).toBe(routes.length * 2);
+
+    const org = organizerStub(env, email);
+    expect(await org.getProfile()).toEqual({ displayName: "Unchanged Name" });
+    expect((await org.listPeople()).map((p) => p.name)).toEqual(["Marisol Fenwick"]);
+    expect((await org.listDrawings()).map((d) => d.name).sort()).toEqual(["Drawn", "Undrawn"]);
+    expect((await ownerView(email, undrawn)).drawn).toBe(false);
+    expect(await sendRows(drawn)).toBe(sendsBefore);
+  });
+});
+
+describe("escaping every free-text field (review M2)", () => {
+  const HOSTILE = `<"'&>`;
+  const ESCAPED = "&lt;&quot;&#39;&amp;&gt;";
+
+  it("escapeHtml escapes all five characters", () => {
+    expect(escapeHtml(`a<b>c"d'e&f`)).toBe("a&lt;b&gt;c&quot;d&#39;e&amp;f");
+    expect(escapeHtml(HOSTILE)).toBe(ESCAPED);
+  });
+
+  it("every page that shows a free-text value shows it escaped", async () => {
+    const email = await named(freshOrganizer(), `Pat ${HOSTILE}`);
+    await call(email, "/organizer/people", { fields: { name: `Saved ${HOSTILE}`, email: "saved@example.com" } });
+    const [person] = await organizerStub(env, email).listPeople();
+    const people = [
+      { name: `Inline ${HOSTILE}`, label: `label ${HOSTILE}`, email: "inline@example.com" },
+      { name: "Plain Person", email: "plain@example.com" },
+    ];
+    const saved: Array<[string, string]> = [["saved", String(person!.id)], [`saved-${person!.id}-label`, `tag ${HOSTILE}`]];
+    const id = await created(email, { name: `Drawing ${HOSTILE}`, budget: `$ ${HOSTILE}`, people, extra: saved });
+
+    const pages: Array<[string, string]> = [];
+    const add = async (label: string, res: Response | Promise<Response>) => pages.push([label, await (await res).text()]);
+    await add("dashboard", call(email, "/organizer"));
+    await add("profile", call(email, "/organizer/profile"));
+    await add("people", call(email, "/organizer/people"));
+    await add("new form", call(email, "/organizer/drawings/new"));
+    await add("drawing, undrawn", call(email, `/organizer/drawings/${id}`));
+    await add("delete confirm", call(email, `/organizer/drawings/${id}/delete`, { fields: {} }));
+    await add("admin page", call(ADMIN, `/organizer/drawings/${id}`));
+    await add(
+      "form re-render",
+      call(email, "/organizer/drawings", {
+        fields: drawingFields({
+          name: `Drawing ${HOSTILE}`,
+          budget: `$ ${HOSTILE}`,
+          people: [...people, { name: "", email: "nameless@example.com" }],
+          extra: saved,
+        }),
+      }),
+    );
+    await drawnByForm(email, id);
+    await add("drawing, drawn", call(email, `/organizer/drawings/${id}`));
+    await add("resend notice", call(email, `/organizer/drawings/${id}/resend`, { fields: { target: "1" } }));
+
+    for (const [label, html] of pages) {
+      expect(html, label).not.toContain(HOSTILE);
+      expect(html, label).toContain(ESCAPED);
+    }
+    const all = pages.map(([, html]) => html).join("\n");
+    for (const value of [`Pat ${ESCAPED}`, `Saved ${ESCAPED}`, `tag ${ESCAPED}`, `Drawing ${ESCAPED}`, `$ ${ESCAPED}`, `Inline ${ESCAPED}`, `label ${ESCAPED}`]) {
+      expect(all).toContain(value);
+    }
+    // The participant's Resend button names them, escaped.
+    expect(pages.find(([l]) => l === "drawing, drawn")![1]).toContain(`aria-label="Resend to Inline ${ESCAPED} (label ${ESCAPED})"`);
+  });
+});
+
+describe("failure wording (review M5)", () => {
+  it.each([
+    ["E_DAILY_LIMIT_EXCEEDED", "the daily sending limit was reached; resend later"],
+    ["E_RECIPIENT_SUPPRESSED", "this address is suppressed and cannot receive email"],
+  ])("%s is explained in plain words", async (code, words) => {
+    const email = await named(freshOrganizer());
+    const id = await created(email);
+    await drawnByForm(email, id);
+    // Test setup: record the outcome the alarm would record for this provider code.
+    await runInDurableObject(drawingStub(env, id)!, (_i, state) => {
+      state.storage.sql.exec(
+        "UPDATE sends SET state = 'failed', code = ?, token = NULL WHERE kind = 'santa' AND participant = 1",
+        code,
+      );
+    });
+    const html = await text(email, `/organizer/drawings/${id}`);
+    expect(html).toContain(words);
+    expect(html).not.toContain(code);
   });
 });
