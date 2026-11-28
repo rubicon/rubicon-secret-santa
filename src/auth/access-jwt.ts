@@ -119,11 +119,17 @@ export async function verifyAccessJwt(
 }
 
 interface KeyCache {
+  /** The last keys downloaded successfully; empty before the first success. */
   keys: AccessJwk[];
+  /** When `keys` were downloaded, in ms; -Infinity before the first success. */
   fetchedAt: number;
+  /** When the last download started, successful or not, in ms. */
+  attemptedAt: number;
 }
 
 const cache = new Map<string, KeyCache>();
+/** At most one download per team domain at a time; concurrent callers share it. */
+const inFlight = new Map<string, Promise<AccessJwk[]>>();
 
 async function downloadKeys(teamDomain: string): Promise<AccessJwk[]> {
   const res = await fetch(`https://${teamDomain}/cdn-cgi/access/certs`);
@@ -138,33 +144,70 @@ async function downloadKeys(teamDomain: string): Promise<AccessJwk[]> {
   );
 }
 
-/** Public keys for the Access team, cached in module memory for 10 minutes. */
-export async function fetchAccessKeys(teamDomain: string): Promise<AccessJwk[]> {
-  const hit = cache.get(teamDomain);
-  if (hit !== undefined && Date.now() - hit.fetchedAt < KEY_TTL_MS) return hit.keys;
-  const keys = await downloadKeys(teamDomain);
-  cache.set(teamDomain, { keys, fetchedAt: Date.now() });
-  return keys;
+/**
+ * Start a download, or join the one already running. The attempt time is recorded before the
+ * request goes out, so the once-a-minute limit also holds while it is in flight and after it fails.
+ * A failed download keeps the last good keys (an empty list if there never were any) and never
+ * rejects.
+ */
+function refresh(teamDomain: string, nowMs: number): Promise<AccessJwk[]> {
+  const pending = inFlight.get(teamDomain);
+  if (pending !== undefined) return pending;
+  const entry = cache.get(teamDomain) ?? { keys: [], fetchedAt: -Infinity, attemptedAt: nowMs };
+  entry.attemptedAt = nowMs;
+  cache.set(teamDomain, entry);
+  const download = downloadKeys(teamDomain)
+    .then(
+      (keys) => {
+        entry.keys = keys;
+        entry.fetchedAt = nowMs;
+        return keys;
+      },
+      () => entry.keys,
+    )
+    .finally(() => inFlight.delete(teamDomain));
+  inFlight.set(teamDomain, download);
+  return download;
 }
 
 /**
- * Verifies a token against the team's published keys. When the token's kid is not among the
- * cached keys the keys are fetched once more (at most once a minute, so garbage tokens cannot
- * drive repeated fetches) before the token is rejected.
+ * The keys to verify with. Fresh keys (under 10 minutes old) are used as they are unless `kid` is
+ * given and missing from them. Otherwise the keys are downloaded again, but at most once a minute
+ * per team domain; inside that minute the current keys are used, stale or empty.
+ */
+async function keysFor(teamDomain: string, nowMs: number, kid: string | null): Promise<AccessJwk[]> {
+  const pending = inFlight.get(teamDomain);
+  if (pending !== undefined) return pending;
+  const entry = cache.get(teamDomain);
+  if (entry === undefined) return refresh(teamDomain, nowMs);
+  const fresh = nowMs - entry.fetchedAt < KEY_TTL_MS;
+  if (fresh && (kid === null || entry.keys.some((k) => k.kid === kid))) return entry.keys;
+  if (nowMs - entry.attemptedAt < REFETCH_MIN_INTERVAL_MS) return entry.keys;
+  return refresh(teamDomain, nowMs);
+}
+
+/**
+ * Public keys for the Access team, cached in module memory for 10 minutes. Never throws: if the
+ * certs endpoint fails, the last good keys are returned, or an empty list (which verifies nothing)
+ * if there never were any. The unknown-kid refetch is not here but in `verifyAccessToken`, because
+ * only it sees the token.
+ */
+export async function fetchAccessKeys(teamDomain: string): Promise<AccessJwk[]> {
+  return keysFor(teamDomain, Date.now(), null);
+}
+
+/**
+ * Verifies a token against the team's published keys; the entry point for every organizer
+ * request. The key cache is timed by `opts.now`. Keys are reused for 10 minutes. When the token's
+ * kid is not among them they are fetched again before the token is rejected, at most once a minute
+ * per team domain, and concurrent requests share one download, so garbage tokens cannot drive
+ * repeated fetches. If the certs endpoint fails, the last good keys are used; with none, the token
+ * is refused. Never throws.
  */
 export async function verifyAccessToken(
   jwt: string,
   opts: VerifyOptions,
 ): Promise<{ email: string } | null> {
-  let keys = await fetchAccessKeys(opts.teamDomain);
-  const kid = headerKid(jwt);
-  if (kid !== null && !keys.some((k) => k.kid === kid)) {
-    const cached = cache.get(opts.teamDomain);
-    if (cached === undefined || Date.now() - cached.fetchedAt >= REFETCH_MIN_INTERVAL_MS) {
-      const fresh = await downloadKeys(opts.teamDomain);
-      cache.set(opts.teamDomain, { keys: fresh, fetchedAt: Date.now() });
-      keys = fresh;
-    }
-  }
+  const keys = await keysFor(opts.teamDomain, opts.now * 1000, headerKid(jwt));
   return verifyAccessJwt(jwt, keys, opts);
 }

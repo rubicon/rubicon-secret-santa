@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+const CSP =
+  "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+
+export type ResponseKind = "page" | "match" | "api";
+
+/**
+ * Every response leaves through here (spec sections 8 and 12). The match page and the API also
+ * get `no-store` and `noindex`. The response is copied first, because one from `fetch()` or the
+ * assets binding has immutable headers.
+ */
+export function withSecurityHeaders(res: Response, kind: ResponseKind): Response {
+  const out = new Response(res.body, res);
+  out.headers.set("Content-Security-Policy", CSP);
+  out.headers.set("X-Content-Type-Options", "nosniff");
+  out.headers.set("Referrer-Policy", "no-referrer");
+  if (kind !== "page") {
+    out.headers.set("Cache-Control", "no-store");
+    out.headers.set("X-Robots-Tag", "noindex");
+  }
+  return out;
+}
+
+const encoder = new TextEncoder();
+
+function base64url(bytes: Uint8Array): string {
+  let s = "";
+  for (const b of bytes) s += String.fromCharCode(b);
+  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function base64urlToBytes(value: string): Uint8Array | null {
+  if (!/^[A-Za-z0-9_-]+$/.test(value)) return null;
+  const padded = value.replace(/-/g, "+").replace(/_/g, "/");
+  try {
+    const binary = atob(padded + "=".repeat((4 - (padded.length % 4)) % 4));
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+  } catch {
+    return null;
+  }
+}
+
+function hmacKey(secret: string, usage: "sign" | "verify"): Promise<CryptoKey> {
+  return crypto.subtle.importKey("raw", encoder.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, [usage]);
+}
+
+/** The organizer's form token: HMAC-SHA256 of the email under CSRF_SECRET, base64url. */
+export async function csrfToken(secret: string, email: string): Promise<string> {
+  const sig = await crypto.subtle.sign("HMAC", await hmacKey(secret, "sign"), encoder.encode(email));
+  return base64url(new Uint8Array(sig));
+}
+
+/**
+ * A state change is allowed only as a POST whose `Origin` is exactly the app's origin and whose
+ * form field `csrf` is this organizer's token (spec section 12). The form is read from a clone, so
+ * the handler can still read the body.
+ *
+ * The token is checked with `crypto.subtle.verify`, which recomputes the HMAC and compares it in
+ * constant time. A plain string comparison stops at the first differing character, so its timing
+ * would tell an attacker how much of a guessed token is right.
+ */
+export async function checkStateChange(
+  req: Request,
+  origin: string,
+  secret: string,
+  email: string,
+): Promise<boolean> {
+  if (req.method !== "POST") return false;
+  if (secret.length === 0) return false;
+  if (req.headers.get("Origin") !== origin) return false;
+  let submitted: File | string | null;
+  try {
+    submitted = (await req.clone().formData()).get("csrf");
+  } catch {
+    return false;
+  }
+  if (typeof submitted !== "string") return false;
+  const bytes = base64urlToBytes(submitted);
+  if (bytes === null) return false;
+  try {
+    return await crypto.subtle.verify("HMAC", await hmacKey(secret, "verify"), bytes, encoder.encode(email));
+  } catch {
+    return false;
+  }
+}
