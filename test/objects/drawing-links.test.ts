@@ -342,6 +342,22 @@ describe("self-resend and the link rules", () => {
     await expectInvariants(stub);
   });
 
+  it("a self-resend from the older live link after an unknown resend replaces the uncertain link (Ruling R)", async () => {
+    const { stub } = await settled();
+    const old = await liveHash(stub, 1);
+    expect(await stub.selfResend(old, Date.now())).toEqual({ kind: "queued" });
+    const uncertain = await pendingHash(stub, 1);
+    await finish(stub, (await latest(stub, 1)).id, { state: "unknown" });
+
+    expect(await stub.selfResend(old, Date.now())).toEqual({ kind: "queued" });
+
+    expect(await stub.lookupMatch(uncertain)).toEqual(NOT_FOUND);
+    expect(await stub.lookupMatch(old)).toMatchObject({ kind: "match" });
+    expect(await liveHash(stub, 1)).toBe(old);
+    expect(await pendingHash(stub, 1)).not.toBe(uncertain);
+    await expectInvariants(stub);
+  });
+
   it("an organizer resend after an unknown resend replaces the uncertain link and keeps the live one (Ruling R)", async () => {
     const { stub, owner } = await settled();
     const old = await liveHash(stub, 1);

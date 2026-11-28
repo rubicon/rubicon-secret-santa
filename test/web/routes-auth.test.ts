@@ -356,6 +356,26 @@ describe("match API", () => {
     },
   );
 
+  it("refuses a valid fragment whose declared Content-Length is over the limit (review M10)", async () => {
+    const { id, token } = await drawnWithToken();
+    const bytes = new TextEncoder().encode(JSON.stringify({ fragment: `${id}.${token}` }));
+    // The real body is small and valid, so only the declared length can refuse it.
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(bytes);
+        controller.close();
+      },
+    });
+    const req = new Request(`${ORIGIN}/api/match`, {
+      method: "POST",
+      headers: { Origin: ORIGIN, "Content-Type": "application/json", "Content-Length": "5000" },
+      body,
+    });
+    expect(req.headers.get("Content-Length")).toBe("5000");
+    const res = await route(req, env, createExecutionContext());
+    expect(await snapshot(res)).toEqual(await snapshot(await apiPost("/api/match", "not json")));
+  });
+
   it("answers an internal failure with the same not-found", async () => {
     // A real fault: a malformed APP_ORIGIN makes parseConfig throw inside the resend handler.
     const broken = { ...env, APP_ORIGIN: "not an origin" } as Env;
