@@ -306,6 +306,30 @@ describe("interrupted sends", () => {
     expect(meta.operation).toBeNull();
   });
 
+  it("marks a claimed record unknown when the batch fails, so it does not block an organizer resend (review M3)", async () => {
+    const { stub, owner } = await drawn();
+    // A real fault after the claim: SQLite refuses to record `sent`, so recordOutcome throws with
+    // the record still `sending`, in the same instance.
+    await runInDurableObject(stub, (_i, state) => {
+      state.storage.sql.exec(
+        "CREATE TRIGGER refuse_sent BEFORE UPDATE OF state ON sends WHEN NEW.state = 'sent' BEGIN SELECT RAISE(ABORT, 'test fault'); END",
+      );
+    });
+
+    await runDurableObjectAlarm(stub);
+
+    const rows = await sends(stub);
+    expect(rows[0]).toMatchObject({ participant: 1, state: "unknown", token: null });
+    expect(rows.slice(1, 5).map((r) => r.state)).toEqual(Array(4).fill("pending"));
+
+    await runInDurableObject(stub, (_i, state) => {
+      state.storage.sql.exec("DROP TRIGGER refuse_sent");
+    });
+    expect(await stub.organizerResend(owner, { participant: 1 })).toEqual({ kind: "queued", count: 1 });
+    const own = (await sends(stub)).filter((r) => r.kind === "santa" && r.participant === 1);
+    expect(own.map((r) => r.state)).toEqual(["unknown", "pending"]);
+  });
+
   it("returns 0 on an object that holds nothing", async () => {
     const stub = drawingStub(env, env.DRAWING.newUniqueId().toString())!;
     expect(await runInDurableObject(stub, (_i, state) => markInterruptedSends(state.storage.sql))).toBe(0);

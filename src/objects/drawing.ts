@@ -599,6 +599,15 @@ export class Drawing extends DurableObject<Env> {
       await this.ctx.storage.setAlarm(next);
       this.retries = 0;
     } catch {
+      // A record this batch claimed and left `sending` would otherwise stay so while this instance
+      // lives, and block resends to that participant (review M3). Alarms never overlap, so every
+      // `sending` record is this batch's. `unknown` is never resent automatically.
+      try {
+        const sql = this.ctx.storage.sql;
+        this.ctx.storage.transactionSync(() => markInterruptedSends(sql));
+      } catch {
+        // The retry alarm below is still set.
+      }
       await this.ctx.storage.setAlarm(this.capAtDeleteAt(Date.now() + this.nextRetryDelay()));
     }
   }
