@@ -521,6 +521,35 @@ describe("the organizer email cap", () => {
     expect(await emailUsage(owner.email)).toBe(300);
   });
 
+  it("fails every email with E_CONFIG, not the daily cap, when the caps snapshot has no email cap (review M4)", async () => {
+    const owner = organizer();
+    const { stub } = await drawn(owner);
+    // A snapshot written without the field, as an older or broken admin configuration would leave it.
+    await runInDurableObject(stub, (_i, state) => {
+      const { maxOrganizerEmailsPerDay: _omitted, ...rest } = DEFAULT_CAPS;
+      state.storage.sql.exec("UPDATE meta SET caps = ?", JSON.stringify(rest));
+    });
+
+    await runUntilQuiet(stub);
+
+    const rows = await sends(stub);
+    expect(rows.length).toBeGreaterThan(5);
+    for (const row of rows) expect(row).toMatchObject({ state: "failed", code: "E_CONFIG", token: null });
+    expect(await emailUsage(owner.email)).toBe(0);
+  });
+
+  it("keeps E_ORGANIZER_DAILY_CAP for a real cap of 0", async () => {
+    const owner = organizer();
+    const { stub } = await drawn(owner);
+    await runInDurableObject(stub, (_i, state) => {
+      state.storage.sql.exec("UPDATE meta SET caps = ?", JSON.stringify({ ...DEFAULT_CAPS, maxOrganizerEmailsPerDay: 0 }));
+    });
+
+    await runUntilQuiet(stub);
+
+    for (const row of await sends(stub)) expect(row).toMatchObject({ state: "failed", code: "E_ORGANIZER_DAILY_CAP" });
+  });
+
   it("reserves each confirmation once, so a fresh organizer's draw records 5 + 2 emails", async () => {
     const owner = organizer();
     const { stub } = await drawn(owner);

@@ -857,6 +857,8 @@ describe("failure wording (review M5)", () => {
   it.each([
     ["E_DAILY_LIMIT_EXCEEDED", "the daily sending limit was reached; resend later"],
     ["E_RECIPIENT_SUPPRESSED", "this address is suppressed and cannot receive email"],
+    // Review M4: a configuration fault is not the organizer's daily limit.
+    ["E_CONFIG", "the email settings of this app are incomplete; tell the person who runs it"],
   ])("%s is explained in plain words", async (code, words) => {
     const email = await named(freshOrganizer());
     const id = await created(email);

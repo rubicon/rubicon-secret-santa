@@ -652,6 +652,7 @@ const DELIVERY_TEXT: Record<Delivery, string> = {
 
 const FAILURE_TEXT: Record<string, string> = {
   E_ORGANIZER_DAILY_CAP: "your daily email limit was reached",
+  E_CONFIG: "the email settings of this app are incomplete; tell the person who runs it",
   E_RELAY_REFUSED: "the address was refused",
   E_BUILD_FAILED: "the email could not be put together",
   // Spec section 10: tell the organizer to resend later, or that the address is suppressed.

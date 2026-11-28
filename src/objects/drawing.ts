@@ -706,18 +706,17 @@ export class Drawing extends DurableObject<Env> {
     const unreserved = due.filter((r) => r.kind === "santa" && r.next_at === null).map((r) => r.id);
     // reserveEmails refuses a count of 0, so it is never called for an empty batch.
     if (unreserved.length === 0) return;
-    const ok = await organizerStub(this.env, meta.organizer).reserveEmails(
-      unreserved.length,
-      now,
-      this.organizerEmailCap(),
-    );
+    const cap = this.organizerEmailCap();
+    const ok =
+      cap !== null && (await organizerStub(this.env, meta.organizer).reserveEmails(unreserved.length, now, cap));
+    const code = cap === null ? "E_CONFIG" : "E_ORGANIZER_DAILY_CAP";
     const sql = this.ctx.storage.sql;
     this.ctx.storage.transactionSync(() => {
       for (const id of unreserved) {
         if (ok) {
           sql.exec("UPDATE sends SET next_at = ? WHERE id = ? AND state = 'pending' AND next_at IS NULL", now, id);
         } else if (this.claimRow(id)) {
-          this.applyOutcome(id, { state: "failed", code: "E_ORGANIZER_DAILY_CAP" }, now);
+          this.applyOutcome(id, { state: "failed", code }, now);
         }
       }
     });
@@ -731,13 +730,15 @@ export class Drawing extends DurableObject<Env> {
    */
   private async reserveConfirmation(meta: MetaRow, sendId: number): Promise<boolean> {
     const now = Date.now();
-    const ok = await organizerStub(this.env, meta.organizer).reserveEmails(1, now, this.organizerEmailCap());
+    const cap = this.organizerEmailCap();
+    const ok = cap !== null && (await organizerStub(this.env, meta.organizer).reserveEmails(1, now, cap));
+    const code = cap === null ? "E_CONFIG" : "E_ORGANIZER_DAILY_CAP";
     const sql = this.ctx.storage.sql;
     this.ctx.storage.transactionSync(() => {
       if (ok) {
         sql.exec("UPDATE sends SET next_at = ? WHERE id = ? AND state = 'pending' AND next_at IS NULL", now, sendId);
       } else if (this.claimRow(sendId)) {
-        this.applyOutcome(sendId, { state: "failed", code: "E_ORGANIZER_DAILY_CAP" }, now);
+        this.applyOutcome(sendId, { state: "failed", code }, now);
       }
     });
     return ok;
@@ -1047,15 +1048,18 @@ export class Drawing extends DurableObject<Env> {
     return allowed;
   }
 
-  /** The stored cap; NaN when it is missing or unreadable, which reserveEmails refuses. */
-  private organizerEmailCap(): number {
+  /**
+   * The stored cap; null when it is missing, unreadable or not a clean integer. That is a fault in
+   * the configuration, not the organizer's daily limit, so it fails sends with E_CONFIG (review M4).
+   */
+  private organizerEmailCap(): number | null {
     try {
       const { caps } = this.ctx.storage.sql.exec<{ caps: string }>("SELECT caps FROM meta LIMIT 1").one();
       const parsed = JSON.parse(caps) as Partial<Caps> | null;
       const cap = parsed?.maxOrganizerEmailsPerDay;
-      return typeof cap === "number" ? cap : Number.NaN;
+      return isCount(cap) ? cap : null;
     } catch {
-      return Number.NaN;
+      return null;
     }
   }
 
