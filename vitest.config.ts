@@ -26,6 +26,9 @@ const PLANS: Record<string, readonly Step[]> = {
   "example.cloudflareaccess.com": [{ delayMs: 1000, keys: ["k1"] }],
   // Slower than the Worker's 5 s certs timeout.
   "hang.access.example.com": [{ delayMs: 7000, keys: ["k1"] }],
+  // Fast at first; then a slow refetch (R1), or one slower than the timeout (R2).
+  "busy.access.example.com": [["k1"], { delayMs: 3000, keys: ["k1", "k2"] }],
+  "stale.access.example.com": [["k1"], { delayMs: 7000, keys: ["k1"] }],
   "ttl.access.example.com": [["k1"]],
   "rotate.access.example.com": [["k1"], ["k1", "k2"]],
   "concurrent.access.example.com": [["k1"], ["k1", "k2"]],

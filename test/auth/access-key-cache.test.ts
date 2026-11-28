@@ -91,6 +91,30 @@ describe("verifyAccessToken key cache", () => {
     expect(await certsRequests(host)).toBe(1);
   });
 
+  it("serves a cached kid at once while a refetch for an unknown kid is in flight", { timeout: 20_000 }, async () => {
+    const host = "busy.access.example.com";
+    expect(await verify(host, T0)).toEqual({ email: EMAIL });
+    // An unknown kid a minute later starts a refetch that takes 3 s.
+    const refetch = verify(host, T0 + 60, "k2");
+    const started = Date.now();
+    expect(await verify(host, T0 + 60)).toEqual({ email: EMAIL });
+    expect(Date.now() - started).toBeLessThan(1000);
+    expect(await refetch).toEqual({ email: EMAIL });
+    expect(await certsRequests(host)).toBe(2);
+  });
+
+  it("falls back to the expired keys when their refetch times out", { timeout: 20_000 }, async () => {
+    const host = "stale.access.example.com";
+    expect(await verify(host, T0)).toEqual({ email: EMAIL });
+    // Past the TTL; the refetch answers only after 7 s, so the bounded wait gives up first.
+    const started = Date.now();
+    expect(await verify(host, T0 + 600)).toEqual({ email: EMAIL });
+    const elapsed = Date.now() - started;
+    expect(elapsed).toBeGreaterThanOrEqual(4900);
+    expect(elapsed).toBeLessThan(6900);
+    expect(await certsRequests(host)).toBe(2);
+  });
+
   it("refuses, and does not throw, when no keys were ever fetched", async () => {
     const host = "down.access.example.com";
     expect(await verify(host, T0)).toBeNull();

@@ -198,20 +198,24 @@ async function awaitBounded(teamDomain: string, download: Promise<AccessJwk[]>):
 }
 
 /**
- * The keys to verify with. Fresh keys (under 10 minutes old) are used as they are unless `kid` is
- * given and missing from them. Otherwise the keys are downloaded again, but at most once a minute
- * per team domain; inside that minute the current keys are used, stale or empty. Concurrent
- * requests share one download, each waiting at most `WAIT_MS` for it.
+ * The keys to verify with. Fresh keys (under 10 minutes old) are used as they are, at once and
+ * even while a download is running, unless `kid` is given and missing from them. Otherwise the
+ * request joins the running download, or starts one at most once a minute per team domain;
+ * inside that minute the current keys are used, stale or empty. Each request waits at most
+ * `WAIT_MS` for a download.
  */
 async function keysFor(teamDomain: string, nowMs: number, kid: string | null): Promise<AccessJwk[]> {
+  const entry = cache.get(teamDomain);
+  if (
+    entry !== undefined &&
+    nowMs - entry.fetchedAt < KEY_TTL_MS &&
+    (kid === null || entry.keys.some((k) => k.kid === kid))
+  ) {
+    return entry.keys;
+  }
   const pending = inFlight.get(teamDomain);
   if (pending !== undefined) return awaitBounded(teamDomain, pending);
-  const entry = cache.get(teamDomain);
-  if (entry !== undefined) {
-    const fresh = nowMs - entry.fetchedAt < KEY_TTL_MS;
-    if (fresh && (kid === null || entry.keys.some((k) => k.kid === kid))) return entry.keys;
-    if (nowMs - entry.attemptedAt < REFETCH_MIN_INTERVAL_MS) return entry.keys;
-  }
+  if (entry !== undefined && nowMs - entry.attemptedAt < REFETCH_MIN_INTERVAL_MS) return entry.keys;
   return awaitBounded(teamDomain, refresh(teamDomain, nowMs));
 }
 
