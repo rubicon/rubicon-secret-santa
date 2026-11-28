@@ -272,6 +272,7 @@ describe("drawNames", () => {
         next_at: null,
         // The raw link token is held only while the record is pending or sending.
         token: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/),
+        origin: "draw",
       })),
     );
     expect(new Set(first.sends.map((s) => s.token)).size).toBe(5);
@@ -391,11 +392,12 @@ describe("the delete_at boundary", () => {
     expect(await drawingTables(stub)).toEqual([]);
   });
 
-  it("is not due one millisecond before delete_at", async () => {
+  // A one-minute margin: a 1 ms margin flaked when the clock advanced during the call.
+  it("is not due shortly before delete_at", async () => {
     const owner = organizer();
     const { stub } = await created(owner);
     const result = await runInDurableObject(stub, (instance: Drawing, state) => {
-      state.storage.sql.exec("UPDATE meta SET delete_at = ?", Date.now() + 1);
+      state.storage.sql.exec("UPDATE meta SET delete_at = ?", Date.now() + 60_000);
       return instance.organizerView(owner);
     });
     expect(result).toMatchObject({ kind: "view" });

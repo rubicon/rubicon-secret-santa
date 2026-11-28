@@ -106,17 +106,14 @@ const SCHEMA = [
   "CREATE TABLE IF NOT EXISTS participants (id INTEGER PRIMARY KEY, name TEXT, label TEXT, email TEXT UNIQUE)",
   "CREATE TABLE IF NOT EXISTS exclusions (a INTEGER, b INTEGER)",
   "CREATE TABLE IF NOT EXISTS assignment (giver INTEGER PRIMARY KEY REFERENCES participants(id), recipient INTEGER REFERENCES participants(id))",
-  "CREATE TABLE IF NOT EXISTS sends (id INTEGER PRIMARY KEY, kind TEXT CHECK (kind IN ('santa', 'draw_private', 'all_sent')), participant INTEGER, version INTEGER, state TEXT, code TEXT, attempts INTEGER DEFAULT 0, next_at INTEGER, token TEXT)",
+  // origin: who triggered a Santa record. Organizer-addressed records leave it NULL.
+  "CREATE TABLE IF NOT EXISTS sends (id INTEGER PRIMARY KEY, kind TEXT CHECK (kind IN ('santa', 'draw_private', 'all_sent')), participant INTEGER, version INTEGER, state TEXT, code TEXT, attempts INTEGER DEFAULT 0, next_at INTEGER, token TEXT, origin TEXT CHECK (origin IN ('draw', 'organizer', 'self')))",
   "CREATE TABLE IF NOT EXISTS links (id INTEGER PRIMARY KEY, participant INTEGER REFERENCES participants(id), hash TEXT UNIQUE, state TEXT CHECK (state IN ('live', 'pending')), send_id INTEGER)",
   "CREATE TABLE IF NOT EXISTS resend_log (participant INTEGER, at INTEGER)",
 ];
 
-/**
- * Each participant's latest Santa record of one version (bound twice to that version). Status and
- * counts read only this row, so a resend replaces a person's earlier result instead of adding to it.
- */
-const LATEST_SANTA =
-  "kind = 'santa' AND version = ? AND id = (SELECT MAX(t.id) FROM sends t WHERE t.kind = 'santa' AND t.version = ? AND t.participant = sends.participant)";
+/** Who triggered a Santa record. */
+type Origin = "draw" | "organizer" | "self";
 
 /** A stored token hash: SHA-256 as lowercase hex. */
 const HASH_PATTERN = /^[0-9a-f]{64}$/;
@@ -306,7 +303,7 @@ export class Drawing extends DurableObject<Env> {
         // while its next_at is NULL, then sets it (see sendDue).
         const sendId = sql
           .exec<{ id: number }>(
-            "INSERT INTO sends (kind, participant, version, state, token) VALUES ('santa', ?, ?, 'pending', ?) RETURNING id",
+            "INSERT INTO sends (kind, participant, version, state, token, origin) VALUES ('santa', ?, ?, 'pending', ?, 'draw') RETURNING id",
             id,
             version,
             link.token,
@@ -341,16 +338,7 @@ export class Drawing extends DurableObject<Env> {
     if (meta === null || !this.authorized(caller, meta)) return { kind: "not_found" };
 
     const sql = this.ctx.storage.sql;
-    // Each person's row shows only their own Santa delivery for the current assignment.
-    const santa = new Map<number, { state: string; code: string | null }>();
-    for (const row of sql
-      .exec<{ participant: number; state: string; code: string | null }>(
-        "SELECT participant, state, code FROM sends WHERE kind = 'santa' AND version = ? ORDER BY id",
-        meta.version,
-      )
-      .toArray()) {
-      santa.set(row.participant, { state: row.state, code: row.code });
-    }
+    const santa = this.organizerDelivery(meta.version);
     const participants = sql
       .exec<{ id: number; name: string; label: string | null; email: string }>(
         "SELECT id, name, label, email FROM participants ORDER BY id",
@@ -473,7 +461,7 @@ export class Drawing extends DurableObject<Env> {
         return { kind: "limited" };
       }
       sql.exec("INSERT INTO resend_log (participant, at) VALUES (?, ?)", link.participant, now);
-      this.queueResend(m.version, link.participant, token, hash, now);
+      this.queueResend(m.version, link.participant, token, hash, "self", now);
       return { kind: "queued" };
     });
     if (result.kind === "queued") await this.armSendAlarm();
@@ -482,7 +470,7 @@ export class Drawing extends DurableObject<Env> {
 
   /**
    * Resend without redraw (spec section 9), to one participant or to every participant whose
-   * latest Santa email is `failed` or `unknown`. Reuses the stored assignment with a fresh link.
+   * organizer-facing delivery (organizerDelivery) is `failed` or `unknown`. Reuses the stored assignment with a fresh link.
    * Records are queued with `next_at` NULL, so the alarm reserves each once against the organizer
    * email cap; a refusal there fails the record with E_ORGANIZER_DAILY_CAP and keeps the old link.
    * `count` is the number of participants whose email is now queued or already in flight.
@@ -503,13 +491,14 @@ export class Drawing extends DurableObject<Env> {
       const m = this.readMeta();
       if (m === null || m.drawn !== 1) return { kind: "not_found" };
       if (!resendAllowed(m)) return { kind: "limited" };
+      const delivery = this.organizerDelivery(m.version);
       let count = 0;
       candidates.forEach((id, i) => {
         if (everyone) {
-          const state = this.latestSanta(m.version, id)?.state;
+          const state = delivery.get(id)?.state;
           if (state !== "failed" && state !== "unknown") return;
         }
-        this.queueResend(m.version, id, tokens[i]!, hashes[i]!, null);
+        this.queueResend(m.version, id, tokens[i]!, hashes[i]!, "organizer");
         count += 1;
       });
       return { kind: "queued", count };
@@ -812,7 +801,7 @@ export class Drawing extends DurableObject<Env> {
 
   /**
    * Queue one draw confirmation per version once its Santa records exist, and one all-sent
-   * confirmation once every Santa record of the version is `sent`. Queued with next_at NULL: due at
+   * confirmation once every participant's organizer-facing delivery is `sent`. Queued with next_at NULL: due at
    * once, and not yet reserved against the cap.
    */
   private queueOrganizerEmails(): void {
@@ -821,14 +810,8 @@ export class Drawing extends DurableObject<Env> {
       const meta = this.readMeta();
       if (meta === null || meta.drawn !== 1) return;
       const v = meta.version;
-      const santa = sql
-        .exec<{ total: number; sent: number }>(
-          `SELECT COUNT(*) AS total, COALESCE(SUM(state = 'sent'), 0) AS sent FROM sends WHERE ${LATEST_SANTA}`,
-          v,
-          v,
-        )
-        .one();
-      if (santa.total === 0) return;
+      const delivery = [...this.organizerDelivery(v).values()];
+      if (delivery.length === 0) return;
       const exists = (kind: TemplateKind): boolean =>
         sql.exec("SELECT 1 FROM sends WHERE kind = ? AND version = ? LIMIT 1", kind, v).toArray().length > 0;
       const queue = (kind: TemplateKind): void => {
@@ -839,8 +822,30 @@ export class Drawing extends DurableObject<Env> {
         );
       };
       if (!exists("draw_private")) queue("draw_private");
-      if (santa.sent === santa.total && !exists("all_sent")) queue("all_sent");
+      if (delivery.every((d) => d.state === "sent") && !exists("all_sent")) queue("all_sent");
     });
+  }
+
+  /**
+   * What the organizer may see of each participant's delivery in a version (Ruling K; spec 9, "own
+   * original delivery"). Built only from records the organizer triggered, the draw's and their own
+   * resends, so a participant's self-resend never shows: `sent` when any of them is `sent`, since
+   * that person then has their assignment and a link that a later failed resend never voids (spec
+   * 8); otherwise the latest of them. The single source for the per-person status row, `all_sent`,
+   * the sent count, and which participants `failed_or_uncertain` selects.
+   */
+  private organizerDelivery(version: number): Map<number, { state: string; code: string | null }> {
+    const delivery = new Map<number, { state: string; code: string | null }>();
+    for (const row of this.ctx.storage.sql
+      .exec<{ participant: number; state: string; code: string | null }>(
+        "SELECT participant, state, code FROM sends WHERE kind = 'santa' AND version = ? AND origin IN ('draw', 'organizer') ORDER BY id",
+        version,
+      )
+      .toArray()) {
+      if (delivery.get(row.participant)?.state === "sent") continue;
+      delivery.set(row.participant, { state: row.state, code: row.code });
+    }
+    return delivery;
   }
 
   /** The participant's latest Santa record of a version, if any. */
@@ -872,10 +877,32 @@ export class Drawing extends DurableObject<Env> {
    *
    * So a participant never has more than one `live` and one `pending` link, nor more than one
    * open record.
+   *
+   * `origin` (Ruling K): an organizer resend that coalesces onto a `pending` or `sending`
+   * self-resend takes it over as `organizer`. A pending one is set back to next_at NULL, so it is
+   * reserved against the organizer cap and is due at once (any retry backoff it was waiting out is
+   * dropped). A self-resend that coalesces onto an organizer record leaves it `organizer`. A
+   * rotation keeps the record's `attempts`, so a coalesced request inherits its remaining retries.
    */
-  private queueResend(version: number, participant: number, token: string, hash: string, nextAt: number | null): void {
+  private queueResend(
+    version: number,
+    participant: number,
+    token: string,
+    hash: string,
+    origin: Exclude<Origin, "draw">,
+    nextAt: number | null = null,
+  ): void {
     const sql = this.ctx.storage.sql;
     const latest = this.latestSanta(version, participant);
+    if (origin === "organizer" && latest !== undefined && (latest.state === "sending" || latest.state === "pending")) {
+      // The organizer asked for this email, so it becomes theirs and shows on their status row. A
+      // pending one is also reserved against the organizer cap (next_at NULL); one in flight
+      // already left without a reservation.
+      sql.exec(
+        "UPDATE sends SET origin = 'organizer', next_at = CASE WHEN state = 'pending' THEN NULL ELSE next_at END WHERE id = ? AND origin = 'self'",
+        latest.id,
+      );
+    }
     if (latest?.state === "sending") return;
     if (latest?.state === "pending") {
       const link = sql
@@ -898,11 +925,12 @@ export class Drawing extends DurableObject<Env> {
     sql.exec("DELETE FROM links WHERE participant = ? AND state = 'pending'", participant);
     const sendId = sql
       .exec<{ id: number }>(
-        "INSERT INTO sends (kind, participant, version, state, next_at, token) VALUES ('santa', ?, ?, 'pending', ?, ?) RETURNING id",
+        "INSERT INTO sends (kind, participant, version, state, next_at, token, origin) VALUES ('santa', ?, ?, 'pending', ?, ?, ?) RETURNING id",
         participant,
         version,
         nextAt,
         token,
+        origin,
       )
       .one().id;
     sql.exec("INSERT INTO links (participant, hash, state, send_id) VALUES (?, ?, 'pending', ?)", participant, hash, sendId);
@@ -978,13 +1006,7 @@ export class Drawing extends DurableObject<Env> {
 
     if (row.kind !== "draw_private" && row.kind !== "all_sent") throw new Error("Unknown send kind.");
     // Counts only: no name, email or pairing reaches an organizer-addressed message.
-    const sent = sql
-      .exec<{ n: number }>(
-        `SELECT COUNT(*) AS n FROM sends WHERE ${LATEST_SANTA} AND state = 'sent'`,
-        row.version,
-        row.version,
-      )
-      .one().n;
+    const sent = [...this.organizerDelivery(row.version).values()].filter((d) => d.state === "sent").length;
     const total = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM participants").one().n;
     const rendered = renderEmail(
       row.kind,

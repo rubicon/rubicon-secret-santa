@@ -51,6 +51,7 @@ interface SendRow {
   attempts: number;
   next_at: number | null;
   token: string | null;
+  origin: string | null;
 }
 
 interface LinkRow {
@@ -422,9 +423,12 @@ describe("self-resend and the link rules", () => {
     const linksBefore = await links(stub);
 
     expect(await stub.selfResend(old, Date.now())).toEqual({ kind: "queued" });
+    expect(await sends(stub)).toEqual(sendsBefore);
     expect(await stub.organizerResend(owner, { participant: 1 })).toEqual({ kind: "queued", count: 1 });
 
-    expect(await sends(stub)).toEqual(sendsBefore);
+    // The email in flight becomes the organizer's (Ruling K); nothing is created.
+    const inFlight = sendsBefore[sendsBefore.length - 1]!;
+    expect(await sends(stub)).toEqual([...sendsBefore.slice(0, -1), { ...inFlight, origin: "organizer" }]);
     expect(await links(stub)).toEqual(linksBefore);
   });
 });
@@ -570,7 +574,7 @@ describe("organizerResend", () => {
     expect(await stub.organizerResend(owner, "failed_or_uncertain")).toEqual({ kind: "queued", count: 0 });
   });
 
-  it("counts each participant's latest Santa row for all_sent and the sent count", async () => {
+  it("counts each participant once for all_sent and the sent count", async () => {
     const owner = organizer();
     const { stub } = await drawn(DEFAULT_CAPS, owner);
     await finish(stub, (await latest(stub, 1)).id, { state: "failed", code: "E_X" });
@@ -588,7 +592,7 @@ describe("organizerResend", () => {
     expect(msg.text).toContain("5 of 5");
   });
 
-  it("shows each person's own latest delivery and leaves everyone else's status unchanged", async () => {
+  it("shows an organizer resend on that person's row and leaves everyone else's status unchanged", async () => {
     const owner = organizer();
     const { stub } = await drawn(DEFAULT_CAPS, owner);
     await finish(stub, (await latest(stub, 2)).id, { state: "failed", code: "E_X" });
@@ -656,4 +660,180 @@ describe("resends and the operation flag", () => {
     expect(await latest(stub, 1)).toMatchObject({ state: "sent" });
     expect(await stub.lookupMatch(hash)).toEqual(NOT_FOUND);
   });
+});
+
+describe("organizer-facing delivery ignores self-resends", () => {
+  async function selectedCount(stub: Stub, owner: Caller): Promise<number> {
+    const result = await stub.organizerResend(owner, "failed_or_uncertain");
+    if (result.kind !== "queued") throw new Error("expected queued");
+    return result.count;
+  }
+
+  it("records who triggered each Santa row", async () => {
+    const owner = organizer();
+    const { stub } = await settled(DEFAULT_CAPS, owner);
+    expect(await stub.selfResend(await liveHash(stub, 1), Date.now())).toEqual({ kind: "queued" });
+    expect(await stub.organizerResend(owner, { participant: 2 })).toEqual({ kind: "queued", count: 1 });
+    const origins = await runInDurableObject(stub, (_i, state) =>
+      state.storage.sql
+        .exec<{ kind: string; participant: number | null; origin: string | null }>(
+          "SELECT kind, participant, origin FROM sends ORDER BY id",
+        )
+        .toArray()
+        .map((r) => [r.kind, r.participant, r.origin]),
+    );
+    expect(origins).toEqual([
+      ...PEOPLE.map((_p, i) => ["santa", i + 1, "draw"]),
+      ["draw_private", null, null],
+      ["all_sent", null, null],
+      ["santa", 1, "self"],
+      ["santa", 2, "organizer"],
+    ]);
+  });
+
+  it("P1: a delivered participant's self-resend, sent or failed, changes neither the view nor failed_or_uncertain", async () => {
+    const owner = organizer();
+    const { stub } = await settled(WIDE_CAPS, owner);
+    const before = await view(stub, owner);
+    const hash = await liveHash(stub, 1);
+
+    expect(await stub.selfResend(hash, Date.now())).toEqual({ kind: "queued" });
+    expect(await view(stub, owner)).toEqual(before);
+    await finish(stub, (await latest(stub, 1)).id, { state: "failed", code: "E_X" });
+    expect(await view(stub, owner)).toEqual(before);
+    expect(await selectedCount(stub, owner)).toBe(0);
+
+    expect(await stub.selfResend(hash, Date.now())).toEqual({ kind: "queued" });
+    await finish(stub, (await latest(stub, 1)).id, { state: "unknown" });
+    expect(await view(stub, owner)).toEqual(before);
+    expect(await selectedCount(stub, owner)).toBe(0);
+
+    expect(await stub.selfResend(hash, Date.now())).toEqual({ kind: "queued" });
+    await runUntilQuiet(stub);
+    expect(await latest(stub, 1)).toMatchObject({ state: "sent" });
+    expect(await view(stub, owner)).toEqual(before);
+    expect(await selectedCount(stub, owner)).toBe(0);
+  });
+
+  it("P2: queues all_sent once every draw row is sent, even if a later self-resend failed", async () => {
+    const { stub } = await drawn();
+    const second = await latest(stub, 2);
+    await setSending(stub, second.id);
+    await runInDurableObject(stub, (instance: Drawing) => {
+      instance.recordOutcome(second.id, { state: "retry", code: "E_RATE_LIMIT_EXCEEDED" }, Date.now());
+    });
+    await runDurableObjectAlarm(stub); // everyone else; draw_private is queued
+
+    expect(await stub.selfResend(await liveHash(stub, 1), Date.now())).toEqual({ kind: "queued" });
+    await finish(stub, (await latest(stub, 1)).id, { state: "failed", code: "E_X" });
+    await runInDurableObject(stub, (_i, state) => {
+      state.storage.sql.exec("UPDATE sends SET next_at = 0 WHERE id = ?", second.id);
+    });
+    await runUntilQuiet(stub);
+
+    expect((await sends(stub)).filter((r) => r.kind === "all_sent").map((r) => r.state)).toEqual(["sent"]);
+  });
+
+  it("P3: the draw confirmation counts each participant's own delivery, not a self-resend", async () => {
+    const { stub } = await drawn();
+    await runDurableObjectAlarm(stub); // every Santa email; draw_private is queued
+    const drawPrivate = (await sends(stub)).find((r) => r.kind === "draw_private")!;
+    const text = async () =>
+      (await runInDurableObject(stub, (instance: Drawing) => instance.buildMessage(drawPrivate.id))).text;
+
+    expect(await stub.selfResend(await liveHash(stub, 1), Date.now())).toEqual({ kind: "queued" });
+    expect(await text()).toContain("5 of 5");
+    await finish(stub, (await latest(stub, 1)).id, { state: "failed", code: "E_X" });
+    expect(await text()).toContain("5 of 5");
+  });
+
+  it("keeps an uncertain first email uncertain after a self-resend is sent", async () => {
+    const owner = organizer();
+    const { stub } = await drawn(DEFAULT_CAPS, owner);
+    await finish(stub, (await latest(stub, 1)).id, { state: "unknown" });
+    await runUntilQuiet(stub);
+
+    expect(await stub.selfResend(await liveHash(stub, 1), Date.now())).toEqual({ kind: "queued" });
+    await runUntilQuiet(stub);
+
+    expect(await latest(stub, 1)).toMatchObject({ state: "sent" });
+    expect((await view(stub, owner)).participants[0]).toMatchObject({ delivery: "uncertain" });
+    expect((await sends(stub)).some((r) => r.kind === "all_sent")).toBe(false);
+    expect(await selectedCount(stub, owner)).toBe(1);
+  });
+
+  it("shows sent for a participant whose draw email failed and whose organizer resend was sent", async () => {
+    const owner = organizer();
+    const { stub } = await drawn(DEFAULT_CAPS, owner);
+    await finish(stub, (await latest(stub, 1)).id, { state: "failed", code: "E_X" });
+    await runUntilQuiet(stub);
+    expect((await view(stub, owner)).participants[0]).toMatchObject({ delivery: "failed", failure: "E_X" });
+    const drawPrivate = (await sends(stub)).find((r) => r.kind === "draw_private")!;
+    const text = async () =>
+      (await runInDurableObject(stub, (instance: Drawing) => instance.buildMessage(drawPrivate.id))).text;
+    expect(await text()).toContain("4 of 5");
+
+    expect(await stub.organizerResend(owner, { participant: 1 })).toEqual({ kind: "queued", count: 1 });
+    await runUntilQuiet(stub);
+
+    expect((await view(stub, owner)).participants[0]).toMatchObject({ delivery: "sent", failure: null });
+    expect(await text()).toContain("5 of 5");
+    // A later failed self-resend does not undo it.
+    expect(await stub.selfResend(await liveHash(stub, 1), Date.now())).toEqual({ kind: "queued" });
+    await finish(stub, (await latest(stub, 1)).id, { state: "failed", code: "E_X" });
+    expect((await view(stub, owner)).participants[0]).toMatchObject({ delivery: "sent", failure: null });
+  });
+
+  it("turns a pending self-resend into the organizer's resend when the organizer coalesces onto it", async () => {
+    const owner = organizer();
+    const { stub } = await settled(DEFAULT_CAPS, owner);
+    const usage = await emailUsage(owner.email);
+    expect(await stub.selfResend(await liveHash(stub, 1), Date.now())).toEqual({ kind: "queued" });
+    const selfRow = await latest(stub, 1);
+
+    expect(await stub.organizerResend(owner, { participant: 1 })).toEqual({ kind: "queued", count: 1 });
+
+    const row = await runInDurableObject(stub, (_i, state) =>
+      state.storage.sql
+        .exec<{ id: number; origin: string; next_at: number | null }>(
+          "SELECT id, origin, next_at FROM sends WHERE id = ?",
+          selfRow.id,
+        )
+        .one(),
+    );
+    expect(row).toEqual({ id: selfRow.id, origin: "organizer", next_at: null });
+    // Participant 1's draw email was sent, so their row stays sent (Ruling K: any sent row).
+    expect((await view(stub, owner)).participants[0]).toMatchObject({ delivery: "sent" });
+    await runUntilQuiet(stub);
+    // The organizer-triggered email is reserved against the organizer cap.
+    expect(await emailUsage(owner.email)).toBe(usage + 1);
+  });
+});
+
+describe("self-resend caps fail closed", () => {
+  const broken: Array<[string, Partial<Caps>]> = [
+    ["a missing per-participant cap", { maxSelfResendPerParticipantPerDay: undefined }],
+    ["a NaN per-participant cap", { maxSelfResendPerParticipantPerDay: Number.NaN }],
+    ["a fractional per-participant cap", { maxSelfResendPerParticipantPerDay: 1.5 }],
+    ["a missing per-drawing factor", { selfResendPerDrawingFactor: undefined }],
+    ["a NaN per-drawing factor", { selfResendPerDrawingFactor: Number.NaN }],
+    ["a negative per-drawing factor", { selfResendPerDrawingFactor: -1 }],
+  ];
+
+  for (const [label, override] of broken) {
+    it(`refuses with ${label}, and writes nothing`, async () => {
+      const { stub } = await settled({ ...DEFAULT_CAPS, ...override } as Caps);
+      const sendsBefore = await sends(stub);
+      const linksBefore = await links(stub);
+
+      expect(await stub.selfResend(await liveHash(stub, 1), Date.now())).toEqual({ kind: "limited" });
+
+      expect(await sends(stub)).toEqual(sendsBefore);
+      expect(await links(stub)).toEqual(linksBefore);
+      const logged = await runInDurableObject(stub, (_i, state) =>
+        state.storage.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM resend_log").one().n,
+      );
+      expect(logged).toBe(0);
+    });
+  }
 });
