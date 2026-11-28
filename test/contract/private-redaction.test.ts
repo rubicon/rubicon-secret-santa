@@ -41,23 +41,29 @@ function displayName(p: Person): string {
 }
 
 /**
- * The only normalization applied before two surfaces are compared, in this order:
- *  1. the drawing id (64 hex characters)        -> <DRAWING-ID>
- *  2. every `<time datetime="…">…</time>` date   -> <time><DATE></time>
- *  3. the epoch-ms `"deleteAt":N` in view JSON   -> "deleteAt":"<TIMESTAMP>"
- *  4. every `name="csrf" value="…"` form token   -> <CSRF>
- *  5. every `name="key" value="…"` draw key      -> <IDEMPOTENCY-KEY>
- * Names, labels, email addresses, counts and statuses are never normalized.
+ * Normalization, used only to compare two twin drawings (same organizer, identical inputs). Two
+ * collections of one drawing are compared raw. Only what differs between twins by nature changes:
+ *  1. each twin's drawing id (exactly, 64 hex characters) -> <DRAWING-ID>
+ *  2. the epoch-ms `"deleteAt":<digits>` in the view JSON  -> "deleteAt":"<TIMESTAMP>"
+ *     (`expectPlainDeleteAt` checks separately that it is a bare integer, so it carries nothing else)
+ * Dates, form tokens, draw keys, names, labels, email addresses, counts and statuses are never
+ * normalized: the twins share an organizer (so the same form token) and a creation day.
  */
-function normalize(surface: string[], drawingId: string): string[] {
+function normalizeTwins(surface: string[], drawingIds: string[]): string[] {
   return surface.map((s) =>
-    s
-      .replaceAll(drawingId, "<DRAWING-ID>")
-      .replace(/<time datetime="[^"]*">[^<]*<\/time>/g, "<time><DATE></time>")
-      .replace(/"deleteAt":\d+/g, '"deleteAt":"<TIMESTAMP>"')
-      .replace(/name="csrf" value="[^"]*"/g, 'name="csrf" value="<CSRF>"')
-      .replace(/name="key" value="[^"]*"/g, 'name="key" value="<IDEMPOTENCY-KEY>"'),
+    drawingIds.reduce((t, id) => t.replaceAll(id, "<DRAWING-ID>"), s).replace(/"deleteAt":\d+/g, '"deleteAt":"<TIMESTAMP>"'),
   );
+}
+
+/** The view JSON's deleteAt is the stored delete_at itself: a bare integer and nothing else. */
+async function expectPlainDeleteAt(surface: string[], stub: Stub, email: string): Promise<void> {
+  const view = await stub.organizerView({ email, isAdmin: false });
+  if (view.kind !== "view") throw new Error("expected a view");
+  const json = surface.filter((s) => s.startsWith('{"kind":"view"'));
+  expect(json).toHaveLength(1);
+  const deleteAts = [...json[0]!.matchAll(/"deleteAt":([^,}]*)/g)].map((m) => m[1]);
+  expect(deleteAts).toEqual([String(view.deleteAt)]);
+  expect(Number.isInteger(view.deleteAt)).toBe(true);
 }
 
 /** No pairing text and no match link anywhere in the surface. */
@@ -153,15 +159,27 @@ interface Spec {
   allowMutual: boolean;
   people: Person[];
   exclusions: Array<[number, number]>;
-  /** Valid assignments, counted up to 2: 1 means the stored one is the only one. */
+  /** Valid assignments, counted up to MIN_VALID: 1 would mean the stored one is the only one. */
   validCount: number;
 }
 
 const SEEDS = Array.from({ length: 20 }, (_, i) => i + 1);
 
+/**
+ * Every generated drawing keeps at least this many valid assignments (exclusions are dropped
+ * until it does). A real draw cannot be seeded, so a twin is redrawn up to TWIN_ATTEMPTS times
+ * until its assignment differs; with at least 4 valid assignments, all TWIN_ATTEMPTS twins equal to
+ * the first has probability at most (1/4)^9, under 4e-6 per drawing.
+ */
+const MIN_VALID = 4;
+
+/** One drawing plus 9 twins is the organizer's 10 creations per day. */
+const TWIN_ATTEMPTS = 9;
+
 function generate(seed: number): Spec {
   const rng = seededRng(seed);
-  const n = 4 + randomInt(rng, 9);
+  // Sizes 4 to 12 in turn, each at least twice except 4 and 5.
+  const n = 4 + ((seed - 1) % 9);
   const allowMutual = randomInt(rng, 2) === 1;
   const organizerTakesPart = seed % 2 === 0;
   const organizer = `contract-organizer-${seed}@example.com`;
@@ -178,8 +196,8 @@ function generate(seed: number): Spec {
     if (exclusions.some(([x, y]) => (x === a && y === b) || (x === b && y === a))) continue;
     exclusions.push([a, b]);
   }
-  // Drop exclusions (last first) until a valid assignment exists, so every drawing can be drawn.
-  while (countValid(n, exclusions, allowMutual, 1) === 0) exclusions.pop();
+  // Drop exclusions (last first) until enough valid assignments exist.
+  while (countValid(n, exclusions, allowMutual, MIN_VALID) < MIN_VALID) exclusions.pop();
   return {
     seed,
     organizer,
@@ -187,7 +205,7 @@ function generate(seed: number): Spec {
     allowMutual,
     people,
     exclusions,
-    validCount: countValid(n, exclusions, allowMutual, 2),
+    validCount: countValid(n, exclusions, allowMutual, MIN_VALID),
   };
 }
 
@@ -239,12 +257,27 @@ async function page(email: string, id: string): Promise<string> {
   return res.text();
 }
 
-/** Draw through the drawing page's own form. */
-async function drawnByForm(email: string, id: string): Promise<void> {
+/**
+ * Draw through the drawing page's own form. The success response is exactly a 303 to the drawing
+ * page with an empty body; it is returned as surface strings, in the collector's format.
+ */
+async function drawnByForm(email: string, id: string): Promise<string[]> {
   const m = /<input type="hidden" name="key" value="([^"]*)"/.exec(await page(email, id));
   expect(m).not.toBeNull();
   const res = await organizerRequest(envFor(email), email, `/organizer/drawings/${id}/draw`, { key: m![1]! });
+  const location = res.headers.get("Location");
+  const body = await res.text();
   expect(res.status).toBe(303);
+  expect(location).toBe(`/organizer/drawings/${id}`);
+  expect(body).toBe("");
+  return [`draw (success): ${res.status} ${location}`, body];
+}
+
+async function deletedByForm(email: string, id: string): Promise<void> {
+  const res = await organizerRequest(envFor(email), email, `/organizer/drawings/${id}/delete`, { confirm: "yes" });
+  expect(res.status).toBe(303);
+  expect(res.headers.get("Location")).toBe("/organizer");
+  expect(await res.text()).toBe("");
 }
 
 /** No current-version record is pending or sending, and no operation holds the flag. */
@@ -376,17 +409,73 @@ async function organizersOwnSantaEmail(stub: Stub, participant: number): Promise
   });
 }
 
-/** A replacement assignment from `draw` with seeded randomness, valid and different from `stored`. */
+/** How many givers have a different recipient in `b` than in `a`. */
+function changedGivers(a: readonly number[], b: readonly number[]): number {
+  return a.filter((r, g) => r !== b[g]).length;
+}
+
+/**
+ * A replacement assignment from `draw` with seeded randomness, valid and different from `stored`:
+ * the first one in which every giver changes recipient, else the one with the most changes among
+ * the 1000 seeds tried.
+ */
 function replacementFor(stored: StoredDraw, seed: number): number[] {
+  let best: number[] | null = null;
   for (let attempt = 0; attempt < 1000; attempt++) {
     const result = draw(
       { n: stored.n, excluded: stored.excluded, allowMutual: stored.allowMutual },
       seededRng(seed * 1000 + attempt),
     );
     if (result.kind !== "ok") throw new Error(`draw returned ${result.kind}`);
-    if (result.recipientOf.some((r, g) => r !== stored.recipientOf[g])) return result.recipientOf;
+    const changes = changedGivers(stored.recipientOf, result.recipientOf);
+    if (best === null || changes > changedGivers(stored.recipientOf, best)) best = result.recipientOf;
+    if (changes === stored.n) break;
   }
-  throw new Error("no different assignment found");
+  if (best === null || changedGivers(stored.recipientOf, best) === 0) throw new Error("no different assignment found");
+  return best;
+}
+
+/** Every send and link row, for checking that a collection's own resends were undone exactly. */
+async function sendsAndLinks(stub: Stub): Promise<{ sends: unknown[]; links: unknown[] }> {
+  return runInDurableObject(stub, (_i, state) => ({
+    sends: state.storage.sql.exec("SELECT * FROM sends ORDER BY id").toArray(),
+    links: state.storage.sql.exec("SELECT * FROM links ORDER BY id").toArray(),
+  }));
+}
+
+/**
+ * Undo what a collection's resends queued while the send batch was held: every send and link row
+ * added after `before`. With every record terminal before the collection, those resends only add
+ * rows (queueResend), so removing them restores storage exactly; the caller checks that it did.
+ */
+async function undoQueuedResends(stub: Stub, before: { sends: unknown[]; links: unknown[] }): Promise<void> {
+  const maxId = (rows: unknown[]) => Math.max(0, ...rows.map((r) => (r as { id: number }).id));
+  await runInDurableObject(stub, (_i, state) => {
+    state.storage.sql.exec("DELETE FROM links WHERE id > ?", maxId(before.links));
+    state.storage.sql.exec("DELETE FROM sends WHERE id > ?", maxId(before.sends));
+  });
+  expect(await sendsAndLinks(stub)).toEqual(before);
+}
+
+interface Drawn {
+  id: string;
+  stub: Stub;
+  /** The successful draw response, as surface strings. */
+  drawResponse: string[];
+}
+
+/** Create a spec's drawing through the form, draw it through the form, and send everything. */
+async function drawnSpec(spec: Spec): Promise<Drawn> {
+  const id = await created(spec.organizer, {
+    name: `Contract exchange ${spec.seed}`,
+    people: spec.people,
+    exclusions: spec.exclusions,
+    allowMutual: spec.allowMutual,
+  });
+  const stub = drawingStub(env, id)!;
+  const drawResponse = await drawnByForm(spec.organizer, id);
+  await settle(stub);
+  return { id, stub, drawResponse };
 }
 
 describe("the generated drawings", () => {
@@ -395,8 +484,9 @@ describe("the generated drawings", () => {
     for (const s of SPECS) {
       expect(s.people.length).toBeGreaterThanOrEqual(4);
       expect(s.people.length).toBeLessThanOrEqual(12);
-      expect(s.validCount).toBeGreaterThanOrEqual(1);
+      expect(s.validCount).toBe(MIN_VALID);
     }
+    expect(new Set(SPECS.map((s) => s.people.length))).toEqual(new Set([4, 5, 6, 7, 8, 9, 10, 11, 12]));
     expect(SPECS.filter((s) => s.organizerTakesPart)).toHaveLength(10);
     expect(SPECS.filter((s) => s.exclusions.length > 0).length).toBeGreaterThanOrEqual(15);
     expect(SPECS.some((s) => s.allowMutual)).toBe(true);
@@ -409,77 +499,127 @@ describe("the generated drawings", () => {
   });
 });
 
-describe("assignment swap and self-resend: the organizer surface does not change", () => {
+describe("twin drawings, assignment swap and self-resend: the organizer surface does not change", () => {
   it.each(SPECS.map((s) => [s.seed, s] as const))(
     "drawing %i",
     async (_seed, spec) => {
       const email = spec.organizer;
       const e = envFor(email);
+      const n = spec.people.length;
+      const resendTarget = 2;
       await named(email);
-      const id = await created(email, {
-        name: `Contract exchange ${spec.seed}`,
-        people: spec.people,
-        exclusions: spec.exclusions,
-        allowMutual: spec.allowMutual,
-      });
-      const stub = drawingStub(env, id)!;
-      await drawnByForm(email, id);
-      await settle(stub);
-      const view = await stub.organizerView({ email, isAdmin: false });
+      const x = await drawnSpec(spec);
+      const view = await x.stub.organizerView({ email, isAdmin: false });
       if (view.kind !== "view") throw new Error("expected a view");
       expect(view.participants.map((p) => p.delivery)).toEqual(spec.people.map(() => "sent"));
       expect(view.organizerEmails).toBe("all_sent");
 
-      const stored = await storedDraw(stub);
+      const stored = await storedDraw(x.stub);
       expect(stored.excluded).toEqual(spec.exclusions);
       expect(stored.allowMutual).toBe(spec.allowMutual);
       expect(isValidAssignment(stored.recipientOf, stored.n, stored.excluded, stored.allowMutual)).toBe(true);
 
-      const a = normalize(await collectOrganizerSurface(e, id, email), id);
-      expectNoPairingText(a);
-
-      // Swap the assignment for a different valid one.
-      if (spec.validCount >= 2) {
-        const replacement = replacementFor(stored, spec.seed);
-        expect(isValidAssignment(replacement, stored.n, stored.excluded, stored.allowMutual)).toBe(true);
-        const giver = replacement.findIndex((r, g) => r !== stored.recipientOf[g]);
-        const hash = await liveHash(stub, giver + 1);
-        expect(await recipientVia(stub, hash)).toBe(displayName(spec.people[stored.recipientOf[giver]!]!));
-        await replaceAssignment(stub, replacement);
-        // The swap took: the same link now shows the new recipient.
-        expect(await recipientVia(stub, hash)).toBe(displayName(spec.people[replacement[giver]!]!));
-
-        const b = normalize(await collectOrganizerSurface(e, id, email), id);
-        expect(b, "the surface changed with the assignment").toEqual(a);
+      // Twin: the same inputs, organizer and name, drawn through the real flow, which cannot be
+      // seeded. Redrawn (each time as a new drawing) until every giver's recipient differs, keeping
+      // the twin with the most changes, within TWIN_ATTEMPTS; the assignments must differ.
+      let y: Drawn | null = null;
+      let best = -1;
+      for (let attempt = 0; attempt < TWIN_ATTEMPTS && best < n; attempt++) {
+        const candidate = await drawnSpec(spec);
+        const theirs = await storedDraw(candidate.stub);
+        expect(isValidAssignment(theirs.recipientOf, theirs.n, theirs.excluded, theirs.allowMutual)).toBe(true);
+        const changes = changedGivers(stored.recipientOf, theirs.recipientOf);
+        if (changes > best) {
+          if (y !== null) await deletedByForm(email, y.id);
+          y = candidate;
+          best = changes;
+        } else {
+          await deletedByForm(email, candidate.id);
+        }
       }
+      expect(best, "the twin's assignment never differed").toBeGreaterThan(0);
+      const twin = y!;
+
+      const xSurface = [...x.drawResponse, ...(await collectOrganizerSurface(e, x.id, email, { resendTo: resendTarget }))];
+      const ySurface = [...twin.drawResponse, ...(await collectOrganizerSurface(e, twin.id, email, { resendTo: resendTarget }))];
+      expectNoPairingText(xSurface);
+      await expectPlainDeleteAt(xSurface, x.stub, email);
+      await expectPlainDeleteAt(ySurface, twin.stub, email);
+      expect(normalizeTwins(ySurface, [x.id, twin.id]), "twin drawings with different assignments differ").toEqual(
+        normalizeTwins(xSurface, [x.id, twin.id]),
+      );
+
+      // Swap the stored assignment for a different valid one; compared raw.
+      const a = xSurface.slice(x.drawResponse.length);
+      await settle(x.stub);
+      const replacement = replacementFor(stored, spec.seed);
+      expect(isValidAssignment(replacement, stored.n, stored.excluded, stored.allowMutual)).toBe(true);
+      const giver = replacement.findIndex((r, g) => r !== stored.recipientOf[g]);
+      const hash = await liveHash(x.stub, giver + 1);
+      expect(await recipientVia(x.stub, hash)).toBe(displayName(spec.people[stored.recipientOf[giver]!]!));
+      await replaceAssignment(x.stub, replacement);
+      // The swap took: the same link now shows the new recipient.
+      expect(await recipientVia(x.stub, hash)).toBe(displayName(spec.people[replacement[giver]!]!));
+      const b = await collectOrganizerSurface(e, x.id, email, { resendTo: resendTarget });
+      expect(b, "the surface changed with the assignment").toEqual(a);
+      await settle(x.stub);
 
       // A participant's own self-resend, while it is queued and once it is sent.
-      const resender = spec.people.length;
-      const oldHash = await liveHash(stub, resender);
-      expect(await stub.selfResend(oldHash, Date.now())).toEqual({ kind: "queued" });
-      const c = normalize(await collectOrganizerSurface(e, id, email), id);
+      const resender = n;
+      const oldHash = await liveHash(x.stub, resender);
+      expect(await x.stub.selfResend(oldHash, Date.now())).toEqual({ kind: "queued" });
+      const c = await collectOrganizerSurface(e, x.id, email, { resendTo: resendTarget });
       expect(c, "the surface changed with a queued self-resend").toEqual(a);
-      await settle(stub);
-      expect((await selfRecords(stub, resender)).map((r) => r.state)).toEqual(["sent"]);
-      expect(await liveHash(stub, resender)).not.toBe(oldHash);
-      const d = normalize(await collectOrganizerSurface(e, id, email), id);
+      await settle(x.stub);
+      expect((await selfRecords(x.stub, resender)).map((r) => r.state)).toEqual(["sent"]);
+      expect(await liveHash(x.stub, resender)).not.toBe(oldHash);
+      const d = await collectOrganizerSurface(e, x.id, email, { resendTo: resendTarget });
       expect(d, "the surface changed with a sent self-resend").toEqual(a);
+      await settle(x.stub);
 
       // The organizer's own Santa email is that participant's own match, not part of the surface.
       if (spec.organizerTakesPart) {
-        const own = await organizersOwnSantaEmail(stub, 1);
+        const own = await organizersOwnSantaEmail(x.stub, 1);
         expect(own.to).toBe(email);
         expect(own.text).toMatch(/buying for/i);
-        for (const s of d) {
+        for (const s of [...xSurface, ...ySurface, ...d]) {
           expect(s).not.toContain(own.text);
           expect(s).not.toContain(own.subject);
         }
       }
 
-      const deleted = await organizerRequest(e, email, `/organizer/drawings/${id}/delete`, { confirm: "yes" });
-      expect(deleted.status).toBe(303);
-      expect(deleted.headers.get("Location")).toBe("/organizer");
-      expect(await deleted.text()).toBe("");
+      // The swap again with emails not all sent (test setup): participant 3's original delivery
+      // failed, participant 4's is uncertain, and the draw confirmation failed. The batch is held,
+      // so the collection's resends stay pending, and they are undone before the second collection.
+      await failOriginal(x.stub, 3, "failed");
+      await failOriginal(x.stub, 4, "unknown");
+      await runInDurableObject(x.stub, (_i, state) => {
+        state.storage.sql.exec(
+          "UPDATE sends SET state = 'failed', code = 'E_RECIPIENT_SUPPRESSED' WHERE kind = 'draw_private'",
+        );
+      });
+      await holdSendBatch(x.stub);
+      const before = await sendsAndLinks(x.stub);
+      const unsentA = await collectOrganizerSurface(e, x.id, email, { resendTo: 3 });
+      const joined = unsentA.join("\n");
+      expect(joined).toContain("this address is suppressed");
+      expect(joined).toContain("Uncertain: it may not have arrived");
+      expect(joined).toContain("A confirmation email to you failed or may not have arrived.");
+      expect(joined).toContain("A new email is queued for everyone whose email failed or is uncertain.");
+      expect(joined).toContain("Sending");
+      expectNoPairingText(unsentA);
+      await undoQueuedResends(x.stub, before);
+      const current = await storedDraw(x.stub);
+      const second = replacementFor(current, spec.seed + 500);
+      expect(isValidAssignment(second, current.n, current.excluded, current.allowMutual)).toBe(true);
+      await replaceAssignment(x.stub, second);
+      const unsentB = await collectOrganizerSurface(e, x.id, email, { resendTo: 3 });
+      expect(unsentB, "the surface changed with the assignment while emails were unsent").toEqual(unsentA);
+      await undoQueuedResends(x.stub, before);
+      await releaseSendBatch(x.stub);
+
+      await deletedByForm(email, x.id);
+      await deletedByForm(email, twin.id);
     },
     TIMEOUT_MS,
   );
@@ -497,13 +637,20 @@ const SIX: Person[] = [
   { name: "Tobiah Wexcombe", label: null, email: "tobiah@example.com" },
 ];
 
-async function drawnSix(email: string): Promise<{ id: string; stub: Stub }> {
+async function drawnSix(email: string): Promise<Drawn> {
   await named(email);
   const id = await created(email, { name: "Contract fixed", people: SIX, exclusions: [[0, 1]], allowMutual: false });
   const stub = drawingStub(env, id)!;
-  await drawnByForm(email, id);
+  const drawResponse = await drawnByForm(email, id);
   await settle(stub);
-  return { id, stub };
+  return { id, stub, drawResponse };
+}
+
+/** The text of the page's one notice. */
+function noticeOf(html: string): string {
+  const notices = [...html.matchAll(/<p class="notice notice-(?:ok|problem)" role="status">([\s\S]*?)<\/p>/g)].map((m) => m[1]!);
+  expect(notices).toHaveLength(1);
+  return notices[0]!;
 }
 
 /** The participant rows of the drawing page, each as its full `<tr>…</tr>`. */
@@ -550,7 +697,12 @@ describe("status rows", () => {
       const before = rows;
       const res = await organizerRequest(envFor(email), email, `/organizer/drawings/${id}/resend`, { target: String(target) });
       expect(res.status).toBe(200);
-      const inResponse = rowsOf(await res.text());
+      const html = await res.text();
+      // The notice names the person the organizer chose, and nothing else.
+      expect(noticeOf(html)).toBe(
+        `A new email to ${displayName(SIX[target - 1]!)} is queued or already on its way. Their current link keeps working until it is sent.`,
+      );
+      const inResponse = rowsOf(html);
       await settle(stub);
       rows = rowsOf(await page(email, id));
       for (let p = 1; p <= SIX.length; p++) {
@@ -568,7 +720,7 @@ describe("self-resend (Ruling K)", () => {
   it("a self-resend that fails or ends uncertain changes nothing the organizer sees", async () => {
     const email = "contract-self-outcomes@example.com";
     const { id, stub } = await drawnSix(email);
-    const a = normalize(await collectOrganizerSurface(envFor(email), id, email), id);
+    const a = await collectOrganizerSurface(envFor(email), id, email, { resendTo: 3 });
     await settle(stub);
 
     for (const outcome of ["failed", "unknown"] as const) {
@@ -583,7 +735,7 @@ describe("self-resend (Ruling K)", () => {
         );
       });
       expect((await selfRecords(stub, 2)).at(-1)!.state).toBe(outcome);
-      const b = normalize(await collectOrganizerSurface(envFor(email), id, email), id);
+      const b = await collectOrganizerSurface(envFor(email), id, email, { resendTo: 3 });
       expect(b, `the surface changed with a self-resend that ended ${outcome}`).toEqual(a);
       await releaseSendBatch(stub);
       await settle(stub);
@@ -591,18 +743,19 @@ describe("self-resend (Ruling K)", () => {
   }, TIMEOUT_MS);
 
   it("a sent self-resend never turns an uncertain original delivery into sent, nor sends the all-sent email", async () => {
-    // Two drawings built the same way; only the first has the self-resend. The organizers differ (a
-    // dashboard lists all of an organizer's drawings) and neither takes part.
+    // Two drawings built the same way by one organizer, who does not take part; only the first has
+    // the self-resend.
+    const email = "contract-twins@example.com";
     const twins = [];
-    for (const email of ["contract-twin-with@example.com", "contract-twin-without@example.com"]) {
-      const { id, stub } = await drawnSix(email);
+    for (let i = 0; i < 2; i++) {
+      const { id, stub, drawResponse } = await drawnSix(email);
       // Test setup: participant 1's draw email was interrupted mid-send (uncertain) before the
       // all-sent confirmation was queued, so that confirmation is removed again.
       await failOriginal(stub, 1, "unknown");
       await runInDurableObject(stub, (_i, state) => {
         state.storage.sql.exec("DELETE FROM sends WHERE kind = 'all_sent'");
       });
-      twins.push({ email, id, stub });
+      twins.push({ email, id, stub, drawResponse });
     }
     const [withResend, without] = twins as [(typeof twins)[0], (typeof twins)[0]];
 
@@ -625,7 +778,9 @@ describe("self-resend (Ruling K)", () => {
     const surfaces = [];
     for (const t of twins) {
       await holdSendBatch(t.stub);
-      surfaces.push(normalize(await collectOrganizerSurface(envFor(t.email), t.id, t.email), t.id));
+      const surface = [...t.drawResponse, ...(await collectOrganizerSurface(envFor(t.email), t.id, t.email, { resendTo: 1 }))];
+      await expectPlainDeleteAt(surface, t.stub, t.email);
+      surfaces.push(normalizeTwins(surface, twins.map((x) => x.id)));
       await releaseSendBatch(t.stub);
     }
     expect(surfaces[0], "a sent self-resend changed the organizer surface").toEqual(surfaces[1]);

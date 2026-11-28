@@ -37,13 +37,20 @@ export async function organizerRequest(
  * and html of each draw-confirmation and all-sent record, through `buildMessage`), and the status
  * and body of the draw, resend and delete actions.
  *
- * The actions are the ones an organizer can submit that change nothing on a drawn drawing: a
- * draw with a key that is not the drawing's (refused as busy), "resend all failed or uncertain"
- * (which queues nothing when nothing failed or is uncertain), and Delete now without the
- * confirmation (the confirmation page). Santa records are never built, even the one addressed to
- * the organizer when the organizer takes part: that email is the organizer's own match.
+ * The actions: a draw with a key that is not the drawing's (refused as busy, changing nothing);
+ * "resend all failed or uncertain"; with `resendTo`, a resend to that one participant (by id); and
+ * Delete now without the confirmation (the confirmation page). The two resends queue an email
+ * whenever there is one to queue, so they come after everything that reads state, and a caller
+ * comparing collections either settles the drawing or holds its send batch. Santa records are
+ * never built, even the one addressed to the organizer when the organizer takes part: that email
+ * is the organizer's own match.
  */
-export async function collectOrganizerSurface(env: Env, drawingId: string, organizerEmail: string): Promise<string[]> {
+export async function collectOrganizerSurface(
+  env: Env,
+  drawingId: string,
+  organizerEmail: string,
+  options: { resendTo?: number } = {},
+): Promise<string[]> {
   const stub = drawingStub(env, drawingId);
   if (stub === null) throw new Error("collectOrganizerSurface needs a valid drawing id");
   const view = await stub.organizerView({ email: organizerEmail, isAdmin: false });
@@ -74,6 +81,9 @@ export async function collectOrganizerSurface(env: Env, drawingId: string, organ
     organizerRequest(env, organizerEmail, `/organizer/drawings/${drawingId}/${name}`, fields);
   await record("draw", await action("draw", { key: PROBE_DRAW_KEY }));
   await record("resend failed or uncertain", await action("resend", { target: "failed" }));
+  if (options.resendTo !== undefined) {
+    await record(`resend to ${options.resendTo}`, await action("resend", { target: String(options.resendTo) }));
+  }
   await record("delete", await action("delete", {}));
   return surface;
 }
