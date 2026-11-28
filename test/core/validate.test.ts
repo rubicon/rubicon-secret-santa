@@ -112,6 +112,25 @@ describe("validateDraft", () => {
     expect(fields(d)).toEqual(["participants[1].email"]);
   });
 
+  it("rejects an empty or over-long participant name, and an over-long label, as the form does (review M8)", () => {
+    const withFirst = (change: Record<string, unknown>) => {
+      const d = draft();
+      d.participants[0] = { ...d.participants[0]!, ...change };
+      return d;
+    };
+    expect(fields(withFirst({ name: "" }))).toEqual(["participants[0].name"]);
+    expect(fields(withFirst({ name: "   " }))).toEqual(["participants[0].name"]);
+    expect(fields(withFirst({ name: "x".repeat(61) }))).toEqual(["participants[0].name"]);
+    expect(fields(withFirst({ name: ` ${"x".repeat(60)} ` }))).toEqual([]);
+    expect(fields(withFirst({ label: "x".repeat(61) }))).toEqual(["participants[0].label"]);
+    expect(fields(withFirst({ label: ` ${"x".repeat(60)} ` }))).toEqual([]);
+    expect(fields(withFirst({ label: "  " }))).toEqual([]);
+    const messages = (change: Record<string, unknown>) => validateDraft(withFirst(change), 50).map((e) => e.message);
+    expect(messages({ name: " " })).toEqual(["Enter a name."]);
+    expect(messages({ name: "x".repeat(61) })).toEqual(["The name can be at most 60 characters."]);
+    expect(messages({ label: "x".repeat(61) })).toEqual(["The label can be at most 60 characters."]);
+  });
+
   it("requires a distinguishing label for duplicate display names", () => {
     const same = draft({
       participants: [

@@ -34,6 +34,13 @@ function draft(overrides: Partial<DrawingDraft> = {}): DrawingDraft {
   };
 }
 
+/** The default draft with its first participant changed. */
+function withFirst(change: Partial<DrawingDraft["participants"][number]>): DrawingDraft {
+  const d = draft();
+  d.participants[0] = { ...d.participants[0]!, ...change };
+  return d;
+}
+
 type Stub = NonNullable<ReturnType<typeof drawingStub>>;
 
 function newStub(): { id: string; stub: Stub } {
@@ -222,6 +229,11 @@ describe("create and organizerView", () => {
     ["a time an hour ahead", { now: Date.now() + 60 * 60 * 1000 }],
     ["a time past the last valid alarm date", { now: 8.64e15 }],
     ["a time six minutes ago", { now: Date.now() - 6 * 60 * 1000 }],
+    // Review M8: the object enforces the form's participant name and label rules itself.
+    ["an empty participant name", { draft: withFirst({ name: "" }) }],
+    ["a participant name of spaces", { draft: withFirst({ name: "   " }) }],
+    ["a participant name over 60 characters", { draft: withFirst({ name: "x".repeat(61) }) }],
+    ["a participant label over 60 characters", { draft: withFirst({ label: "x".repeat(61) }) }],
   ])("refuses %s and stores nothing", async (_label, override) => {
     const { stub } = newStub();
     const result = await stub.create({

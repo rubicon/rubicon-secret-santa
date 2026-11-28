@@ -119,10 +119,17 @@ export function validateDraft(draft: DrawingDraft, maxParticipants: number): Val
         }
       }
 
+      // The create form's rules (buildDraft), so the Drawing object enforces them too (review M8).
       const nameOk = typeof name === "string";
-      if (!nameOk) add(`participants[${i}].name`, "Enter a name.");
+      if (!nameOk || name.trim().length === 0) add(`participants[${i}].name`, "Enter a name.");
+      else if (name.trim().length > MAX_NAME_LENGTH) {
+        add(`participants[${i}].name`, `The name can be at most ${MAX_NAME_LENGTH} characters.`);
+      }
       const labelOk = label === null || label === undefined || typeof label === "string";
       if (!labelOk) add(`participants[${i}].label`, "The label must be text.");
+      else if (typeof label === "string" && label.trim().length > MAX_NAME_LENGTH) {
+        add(`participants[${i}].label`, `The label can be at most ${MAX_NAME_LENGTH} characters.`);
+      }
       if (nameOk && labelOk) {
         const identity = displayIdentity({ name, label: (label as string | null | undefined) ?? null });
         if (identities.has(identity)) {
