@@ -716,6 +716,57 @@ describe("the drawing page", () => {
     }
   });
 
+  it("the drawing page of an entry that was never created says so and offers Delete now (review I1, residual 2)", async () => {
+    const email = await named(freshOrganizer());
+    const id = await registeredNeverCreated(email, "Never created");
+    try {
+      const res = await call(email, `/organizer/drawings/${id}`);
+      expect(res.status).toBe(200);
+      expect(res.headers.get("Cache-Control")).toBe("no-store");
+      expect(res.headers.get("X-Robots-Tag")).toBe("noindex");
+      const html = await res.text();
+      expect(html).toContain("Never created");
+      expect(html).toContain("could not be created");
+      expect(html).toContain(`action="/organizer/drawings/${id}/delete"`);
+      expect(html).not.toContain(`action="/organizer/drawings/${id}/draw"`);
+    } finally {
+      await onRegistry(`DELETE FROM drawings WHERE organizer = '${email}'`);
+    }
+  });
+
+  it("the drawing page of an id outside the caller's own index is the same 404 as an unknown id (review I1, residual 2)", async () => {
+    const owner = await named(freshOrganizer());
+    const id = await registeredNeverCreated(owner, "Never created");
+    const other = await named(freshOrganizer());
+    await named(ADMIN, "Admin Organizer");
+    const snapshot = async (email: string, path: string) => {
+      const res = await call(email, path);
+      return { status: res.status, headers: [...res.headers], body: await res.text() };
+    };
+    try {
+      for (const email of [other, ADMIN]) {
+        const unknown = await snapshot(email, `/organizer/drawings/${env.DRAWING.newUniqueId().toString()}`);
+        expect(unknown.status).toBe(404);
+        expect(await snapshot(email, `/organizer/drawings/${id}`)).toEqual(unknown);
+      }
+      // An own entry past its delete_at is not a create that failed: it keeps the 404.
+      const now = Date.now();
+      const expired = env.DRAWING.newUniqueId().toString();
+      await runInDurableObject(organizerStub(env, owner), (_i, state) => {
+        state.storage.sql.exec(
+          "INSERT INTO drawings (id, name, created_at, delete_at) VALUES (?, 'Expired', ?, ?)",
+          expired,
+          now - 91 * DAY_MS,
+          now - DAY_MS,
+        );
+      });
+      const unknown = await snapshot(owner, `/organizer/drawings/${env.DRAWING.newUniqueId().toString()}`);
+      expect(await snapshot(owner, `/organizer/drawings/${expired}`)).toEqual(unknown);
+    } finally {
+      await onRegistry(`DELETE FROM drawings WHERE organizer = '${owner}'`);
+    }
+  });
+
   it("another organizer cannot delete an entry that was registered but never created (review I1, residual 2)", async () => {
     const owner = await named(freshOrganizer());
     const id = await registeredNeverCreated(owner, "Never created");

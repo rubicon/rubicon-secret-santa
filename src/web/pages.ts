@@ -783,6 +783,22 @@ ${deleteSection(o.csrf, o.id, o.deleteAt)}`,
   );
 }
 
+/** An entry in the organizer's own list whose create did not finish (review I1, residual 2). */
+export function notCreatedPage(o: { appName: string; csrf: string; id: string; entry: DrawingIndexEntry }): string {
+  return organizerPage(
+    o.appName,
+    o.entry.name,
+    html`<p class="crumb"><a href="/organizer">Your drawings</a></p>
+<h1>${o.entry.name}</h1>
+<p>This drawing could not be created. Delete it to remove it from your drawings list.</p>
+${factList([
+  ["Created", dateOf(o.entry.createdAt)],
+  ["Deleted automatically", dateOf(o.entry.deleteAt)],
+])}
+${deleteSection(o.csrf, o.id, o.entry.deleteAt)}`,
+  );
+}
+
 export function deleteConfirmPage(o: { appName: string; csrf: string; id: string; name: string }): string {
   return organizerPage(
     o.appName,

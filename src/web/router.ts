@@ -393,7 +393,13 @@ function renderOwnView(ctx: OrganizerContext, id: string, view: OrganizerView, n
 
 async function drawingPage(ctx: OrganizerContext, id: string): Promise<Response> {
   const loaded = await loadDrawing(ctx.env, ctx.caller, id);
-  if (loaded === null) return notFound(ctx.env);
+  if (loaded === null) {
+    // An entry in the caller's own index with no drawing behind it, and not yet past its delete_at
+    // (which the dashboard hides): a create that stopped after registration (review I1, residual 2).
+    const own = await ownIndexEntry(ctx, id);
+    if (own === null || own.deleteAt <= Date.now()) return notFound(ctx.env);
+    return htmlResponse(pages.notCreatedPage({ appName: ctx.appName, csrf: ctx.csrf, id, entry: own }));
+  }
   if (loaded.as === "organizer") return htmlResponse(renderOwnView(ctx, id, loaded.view));
   // Ruling O: name, dates and Delete now only. The view has no created date; delete_at is fixed at
   // created_at + RETENTION_MS (Delete now changes only the registry's copy), so it is derived.
