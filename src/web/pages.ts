@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import {
+  DATE_FORMAT,
   HARD_MAX_PARTICIPANTS,
   MAX_BUDGET_LENGTH,
   MAX_NAME_LENGTH,
@@ -20,8 +21,6 @@ export interface Notice {
 
 // ---------------------------------------------------------------------------------------------
 // Shared pieces
-
-const DATE_FORMAT = new Intl.DateTimeFormat("en-US", { timeZone: "UTC", year: "numeric", month: "long", day: "numeric" });
 
 /** A timestamp as a `<time>` element; dates are shown in UTC, the zone the server keeps. */
 function dateOf(ms: number): SafeHtml {

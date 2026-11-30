@@ -5,6 +5,9 @@ export const MAX_BUDGET_LENGTH = 60;
 export const MAX_EMAIL_LENGTH = 254;
 export const HARD_MAX_PARTICIPANTS = 100;
 
+/** How the app shows a date: in UTC, the zone the server keeps. */
+export const DATE_FORMAT = new Intl.DateTimeFormat("en-US", { timeZone: "UTC", year: "numeric", month: "long", day: "numeric" });
+
 export interface DrawingDraft {
   name: string;
   mode: "private";
@@ -45,7 +48,11 @@ function displayIdentity(p: { name: string; label: string | null }): string {
   return JSON.stringify([p.name.trim().toLowerCase(), label]);
 }
 
-export function validateDraft(draft: DrawingDraft, maxParticipants: number): ValidationError[] {
+/**
+ * Every problem with `draft`. With `deleteAt`, the drawing's deletion time, an exchange date on or
+ * after the deletion date (in UTC, as dates are shown) is refused (review M5).
+ */
+export function validateDraft(draft: DrawingDraft, maxParticipants: number, deleteAt?: number): ValidationError[] {
   const errors: ValidationError[] = [];
   const add = (field: string, message: string) => errors.push({ field, message });
   const cap = Math.min(maxParticipants, HARD_MAX_PARTICIPANTS);
@@ -75,6 +82,8 @@ export function validateDraft(draft: DrawingDraft, maxParticipants: number): Val
   if (draft.exchangeDate !== null) {
     if (typeof draft.exchangeDate !== "string" || !isRealDate(draft.exchangeDate)) {
       add("exchangeDate", "The exchange date must be a real date in YYYY-MM-DD form.");
+    } else if (deleteAt !== undefined && draft.exchangeDate >= new Date(deleteAt).toISOString().slice(0, 10)) {
+      add("exchangeDate", `The exchange date must be before the deletion date, ${DATE_FORMAT.format(deleteAt)}.`);
     }
   }
 

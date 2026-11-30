@@ -355,6 +355,24 @@ describe("the create form", () => {
     expect(await registryRowsFor(email)).toBe(0);
   });
 
+  it("refuses an exchange date on or after the deletion date, showing that date (review M5)", async () => {
+    const email = await named(freshOrganizer());
+    const shown = (ms: number) =>
+      new Intl.DateTimeFormat("en-US", { timeZone: "UTC", year: "numeric", month: "long", day: "numeric" }).format(ms);
+    const late = new Date(Date.now() + 200 * DAY_MS).toISOString().slice(0, 10);
+    const before = shown(Date.now() + 90 * DAY_MS);
+    const res = await call(email, "/organizer/drawings", { fields: drawingFields({ exchangeDate: late }) });
+    const after = shown(Date.now() + 90 * DAY_MS);
+    expect(res.status).toBe(400);
+    const message = fieldError(await res.text(), "exchangeDate");
+    expect([
+      `The exchange date must be before the deletion date, ${before}.`,
+      `The exchange date must be before the deletion date, ${after}.`,
+    ]).toContain(message);
+    expect(await organizerStub(env, email).listDrawings()).toEqual([]);
+    expect(await registryRowsFor(email)).toBe(0);
+  });
+
   it("blank rows are skipped, and messages land beside the row they belong to", async () => {
     const email = await named(freshOrganizer());
     const fields = drawingFields({ people: [] }).filter(([k]) => k !== "rows");

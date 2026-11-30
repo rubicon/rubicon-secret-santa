@@ -87,6 +87,19 @@ describe("validateDraft", () => {
     expect(fields(draft({ exchangeDate: "2026-12-25" }))).toEqual([]);
   });
 
+  it("rejects an exchange date on or after the deletion date, and names that date (review M5)", () => {
+    // Deleted at 15:00 UTC on 1 March 2027; dates are shown in UTC.
+    const deleteAt = Date.UTC(2027, 2, 1, 15, 0, 0);
+    const at = (exchangeDate: string) => validateDraft(draft({ exchangeDate }), 50, deleteAt);
+    expect(at("2027-02-28")).toEqual([]);
+    const message = "The exchange date must be before the deletion date, March 1, 2027.";
+    expect(at("2027-03-01")).toEqual([{ field: "exchangeDate", message }]);
+    expect(at("2027-03-02")).toEqual([{ field: "exchangeDate", message }]);
+    // A malformed date keeps its own message only.
+    expect(at("2027-13-01").map((e) => e.message)).toEqual(["The exchange date must be a real date in YYYY-MM-DD form."]);
+    expect(validateDraft(draft({ exchangeDate: null }), 50, deleteAt)).toEqual([]);
+  });
+
   it("rejects a mode other than private", () => {
     const bad = draft({ mode: "display" as unknown as "private" });
     expect(fields(bad)).toEqual(["mode"]);

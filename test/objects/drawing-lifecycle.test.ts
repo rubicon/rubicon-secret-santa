@@ -234,6 +234,11 @@ describe("create and organizerView", () => {
     ["a participant name of spaces", { draft: withFirst({ name: "   " }) }],
     ["a participant name over 60 characters", { draft: withFirst({ name: "x".repeat(61) }) }],
     ["a participant label over 60 characters", { draft: withFirst({ label: "x".repeat(61) }) }],
+    // Review M5: an exchange date on or after delete_at.
+    [
+      "an exchange date after the deletion date",
+      { draft: draft({ exchangeDate: new Date(Date.now() + RETENTION_MS + 2 * 86_400_000).toISOString().slice(0, 10) }) },
+    ],
   ])("refuses %s and stores nothing", async (_label, override) => {
     const { stub } = newStub();
     const result = await stub.create({

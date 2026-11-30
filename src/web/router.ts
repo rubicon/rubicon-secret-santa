@@ -296,17 +296,19 @@ async function createDrawing(ctx: OrganizerContext, fd: FormData): Promise<Respo
     );
   if (fd.get("more") !== null) return render(new Map(), 200, pages.withMoreRows(form));
 
+  // One clock reading: delete_at is fixed here, checked against the exchange date, and passed to
+  // every object that stores it.
+  const now = Date.now();
+  const deleteAt = now + RETENTION_MS;
+
   const built = pages.buildDraft(form, saved);
   const errors = built.errors;
-  for (const e of validateDraft(built.draft, caps.maxParticipants)) {
+  for (const e of validateDraft(built.draft, caps.maxParticipants, deleteAt)) {
     const key = built.keyOf(e.field);
     if (!errors.has(key)) errors.set(key, e.message);
   }
   if (errors.size > 0) return render(errors, 400);
 
-  // One clock reading: delete_at is fixed here and passed to every object that stores it.
-  const now = Date.now();
-  const deleteAt = now + RETENTION_MS;
   const id = env.DRAWING.newUniqueId().toString();
   const name = built.draft.name.trim();
   const formError = (message: string, status: number) => render(new Map([["form", message]]), status);

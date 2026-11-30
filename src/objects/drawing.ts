@@ -136,7 +136,7 @@ function isValidInit(init: CreateInit): boolean {
   // Fail closed: validateDraft treats a NaN cap as no cap at all.
   const cap = init.caps?.maxParticipants;
   if (!Number.isInteger(cap) || cap < 0) return false;
-  return validateDraft(init.draft, cap).length === 0;
+  return validateDraft(init.draft, cap, init.now + RETENTION_MS).length === 0;
 }
 
 /** The name a participant is shown by; the label tells apart two people with the same name (spec 9). */
