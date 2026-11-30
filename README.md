@@ -24,10 +24,7 @@ them with a setup script; until then you do them by hand.
 
 ### Prerequisites
 
-- A Cloudflare account on Workers Paid. The draw needs it: in the worst case, at the
-  100-participant ceiling, it can use about 0.6 s of CPU (measured in Node during development),
-  and the Workers Free plan allows 10 ms of CPU time per HTTP request
-  ([Workers limits](https://developers.cloudflare.com/workers/platform/limits/)).
+- A Cloudflare account on Workers Paid. The design assumes it.
 - A sending subdomain already onboarded to Cloudflare Email Sending, for example
   `mail.example.com`. Do not onboard an apex domain that carries other mail. The sender address
   (`santa@mail.example.com` in the template) must be on that subdomain.
