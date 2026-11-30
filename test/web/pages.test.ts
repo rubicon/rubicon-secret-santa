@@ -7,7 +7,7 @@ import { drawingStub } from "../../src/objects/drawing";
 import { organizerStub } from "../../src/objects/organizer";
 import { registryStub } from "../../src/objects/registry";
 import { escapeHtml } from "../../src/web/html";
-import { rollBackCreate, route } from "../../src/web/router";
+import { notCreatedMessage, rollBackCreate, route } from "../../src/web/router";
 import { csrfToken } from "../../src/web/security";
 import { accessHeaders } from "../helpers/access";
 
@@ -120,6 +120,32 @@ async function registryRowsFor(email: string): Promise<number> {
   return runInDurableObject(registryStub(env), (_i, state) =>
     state.storage.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM drawings WHERE organizer = ?", email).one().n,
   );
+}
+
+/** Run `sql` on the shared registry. */
+async function onRegistry(sql: string): Promise<void> {
+  await runInDurableObject(registryStub(env), (_i, state) => {
+    state.storage.sql.exec(sql);
+  });
+}
+
+/** The registry rows of `email`, with their delete_at. */
+async function registryEntriesFor(email: string): Promise<Array<{ id: string; delete_at: number }>> {
+  return runInDurableObject(registryStub(env), (_i, state) =>
+    state.storage.sql
+      .exec<{ id: string; delete_at: number }>("SELECT id, delete_at FROM drawings WHERE organizer = ?", email)
+      .toArray(),
+  );
+}
+
+/** An entry as a create leaves it after registration and reservation, when the Drawing was never created. */
+async function registeredNeverCreated(email: string, name: string): Promise<string> {
+  const id = env.DRAWING.newUniqueId().toString();
+  const now = Date.now();
+  const entry = { id, name, createdAt: now, deleteAt: now + 90 * DAY_MS };
+  expect(await registryStub(env).registerDrawing({ ...entry, organizer: email })).toEqual({ ok: true });
+  expect(await organizerStub(env, email).reserveDrawing(entry, DEFAULT_CAPS)).toEqual({ ok: true });
+  return id;
 }
 
 /**
@@ -420,7 +446,7 @@ describe("rolling back a create that did not succeed (Ruling G, Ruling P, review
       }),
     ).toEqual({ ok: true });
 
-    expect(await rollBackCreate(env, id, now)).toBe(true);
+    expect(await rollBackCreate(env, id, now)).toBe("undone");
     expect(await org.listDrawings()).toEqual([]);
     expect(await registryRowsFor(email)).toBe(0);
     const tables = await runInDurableObject(stub, (_i, state) =>
@@ -442,7 +468,7 @@ describe("rolling back a create that did not succeed (Ruling G, Ruling P, review
       state.storage.sql.exec("UPDATE drawings SET organizer = NULL WHERE id = ?", id);
     });
 
-    expect(await rollBackCreate(env, id, now)).toBe(false);
+    expect(await rollBackCreate(env, id, now)).toBe("due");
 
     const row = await runInDurableObject(registryStub(env), (_i, state) =>
       state.storage.sql.exec<{ delete_at: number }>("SELECT delete_at FROM drawings WHERE id = ?", id).one(),
@@ -464,6 +490,56 @@ describe("rolling back a create that did not succeed (Ruling G, Ruling P, review
     expect(await organizerStub(env, email).listDrawings()).toEqual([]);
     expect(await registryRowsFor(email)).toBe(0);
   });
+
+  it("a refused create whose rollback was only marked due does not say nothing was saved (review B2)", async () => {
+    const email = await named(`${crypto.randomUUID()}@example`);
+    // A real fault, no mock: the registry cannot delete this organizer's row, so the confirmation fails.
+    await onRegistry(
+      `CREATE TRIGGER keep_row BEFORE DELETE ON drawings WHEN OLD.organizer = '${email}' BEGIN SELECT RAISE(ABORT, 'test fault'); END`,
+    );
+    try {
+      const before = Date.now();
+      const res = await call(email, "/organizer/drawings", { fields: drawingFields({ name: "Refused drawing" }) });
+      expect(res.status).toBe(400);
+      const message = fieldError(await res.text(), "form");
+      expect(message).not.toContain("nothing was saved");
+      expect(message).toContain("it will be deleted automatically within a day");
+      const rows = await registryEntriesFor(email);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.delete_at).toBeLessThanOrEqual(Date.now());
+      expect(rows[0]!.delete_at).toBeGreaterThanOrEqual(before);
+    } finally {
+      await onRegistry("DROP TRIGGER keep_row");
+      await onRegistry(`DELETE FROM drawings WHERE organizer = '${email}'`);
+    }
+  });
+
+  it("the message after a rollback claims only what the rollback did (review B1, B2)", () => {
+    const next = "Submit the form again.";
+    expect(notCreatedMessage("undone", next)).toBe("The drawing could not be created, so nothing was saved. Submit the form again.");
+    expect(notCreatedMessage("due", next)).toBe(
+      "The drawing could not be created. If it shows in your drawings list, it will be deleted automatically within a day. Submit the form again.",
+    );
+    const failed = notCreatedMessage("failed", next);
+    expect(failed).not.toContain("nothing was saved");
+    expect(failed).not.toContain("within a day");
+    expect(failed).toBe(
+      "The drawing could not be created. If it shows in your drawings list, it will be deleted automatically. Submit the form again.",
+    );
+  });
+
+  it("rollBackCreate reports failed when the entry can be neither confirmed nor marked due (review B1)", async () => {
+    const email = freshOrganizer();
+    const id = await registeredNeverCreated(email, "Doomed");
+    // A NULL organizer makes the confirmation fail, and a non-integer time makes markDueNow refuse.
+    await onRegistry(`UPDATE drawings SET organizer = NULL WHERE id = '${id}'`);
+    try {
+      expect(await rollBackCreate(env, id, Number.NaN)).toBe("failed");
+    } finally {
+      await onRegistry(`DELETE FROM drawings WHERE id = '${id}'`);
+    }
+  });
+
 });
 
 describe("the dashboard", () => {

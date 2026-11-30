@@ -6,7 +6,7 @@ import { hashToken, parseMatchFragment } from "../core/token";
 import { MAX_NAME_LENGTH, validateDraft } from "../core/validate";
 import { parseConfig } from "../env";
 import { RETENTION_MS, drawingStub, type CreateResult, type OrganizerView } from "../objects/drawing";
-import { organizerStub } from "../objects/organizer";
+import { organizerStub, type ReserveDrawingResult } from "../objects/organizer";
 import { registryStub } from "../objects/registry";
 import { htmlResponse } from "./html";
 import * as pages from "./pages";
@@ -230,34 +230,53 @@ function capMessage(error: "active_cap" | "daily_cap", caps: Caps): string {
     : `You have created ${caps.maxDrawingsPerDay} drawings in the last 24 hours, the most allowed. You can create another once a day has passed since the earliest of them.`;
 }
 
+/** Mark a registry entry due now. False when the registry refused or could not be reached. */
+async function markDue(env: Env, id: string, now: number): Promise<boolean> {
+  try {
+    return (await registryStub(env).markDueNow(id, now)).ok;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * How a rollback ended: "undone" when the purge and the confirmation both succeeded; "due" when
+ * the entry was marked due instead, so the registry's next alarm cleans it up within a day;
+ * "failed" when neither happened, so the entry keeps its delete_at (review B1).
+ */
+export type RollBack = "undone" | "due" | "failed";
+
 /**
  * Undo a create that did not succeed, once its registry entry exists (Ruling G, review I1): purge
  * the drawing, then let the registry confirm the deletion, which removes the organizer's index
  * entry and then its own row. If any step fails, the entry is marked due, so the registry's next
- * alarm purges the drawing and confirms it; nothing of a failed create waits for the 90-day rule.
- * True when the purge and the confirmation both succeeded.
+ * alarm purges the drawing and confirms it.
  */
-export async function rollBackCreate(env: Env, id: string, now: number): Promise<boolean> {
+export async function rollBackCreate(env: Env, id: string, now: number): Promise<RollBack> {
   try {
     const stub = drawingStub(env, id);
     if (stub !== null) await stub.purge();
-    if ((await registryStub(env).confirmDeleted(id)).ok) return true;
+    if ((await registryStub(env).confirmDeleted(id)).ok) return "undone";
   } catch {
     // Left to the registry's alarm below.
   }
-  try {
-    await registryStub(env).markDueNow(id, now);
-  } catch {
-    // The entry keeps its delete_at, and the registry's alarm cleans it up then.
+  return (await markDue(env, id, now)) ? "due" : "failed";
+}
+
+/** The form message for a create that was rolled back, true to how the rollback ended (B1, B2). */
+export function notCreatedMessage(rollBack: RollBack, next: string): string {
+  if (rollBack === "undone") return `The drawing could not be created, so nothing was saved. ${next}`;
+  if (rollBack === "due") {
+    return `The drawing could not be created. If it shows in your drawings list, it will be deleted automatically within a day. ${next}`;
   }
-  return false;
+  return `The drawing could not be created. If it shows in your drawings list, it will be deleted automatically. ${next}`;
 }
 
 /**
  * The create flow (Ruling G and Task 10), reading every result: the form's own checks and
- * validateDraft; reserveDrawing; registerDrawing; create; then a 303 to the new drawing. The
- * registry entry is written before the drawing exists (review I1), so every drawing, and every
- * index entry that outlives a failed create, has a work-list row that ends it.
+ * validateDraft; registerDrawing; reserveDrawing; create; then a 303 to the new drawing. The
+ * registry entry is written before the index entry and before the drawing (review I1), so every
+ * drawing, and every index entry, has a work-list row that ends it.
  */
 async function createDrawing(ctx: OrganizerContext, fd: FormData): Promise<Response> {
   const { env, caller } = ctx;
@@ -292,10 +311,9 @@ async function createDrawing(ctx: OrganizerContext, fd: FormData): Promise<Respo
   const name = built.draft.name.trim();
   const formError = (message: string, status: number) => render(new Map([["form", message]]), status);
 
-  const reserved = await org.reserveDrawing({ id, name, createdAt: now, deleteAt }, caps);
-  if (!reserved.ok) return formError(capMessage(reserved.error, caps), 400);
-
   // Ruling G: registered before the drawing exists, so it is never usable without a work-list row.
+  // Registered before the index entry is reserved, too (review I1, residual 1), so no invocation
+  // can stop with an index entry that no registry row will ever end.
   let registered = false;
   try {
     registered = (await registryStub(env).registerDrawing({ id, name, organizer: caller.email, createdAt: now, deleteAt })).ok;
@@ -303,15 +321,31 @@ async function createDrawing(ctx: OrganizerContext, fd: FormData): Promise<Respo
     registered = false;
   }
   if (!registered) {
-    // No drawing was created, so only the reservation is released (its creation still counts toward
-    // the daily cap, as forgetDrawing documents). A registration that threw after it committed is
-    // confirmed by the registry's alarm at delete_at, which also forgets this entry.
-    try {
-      await org.forgetDrawing(id);
-    } catch {
-      // Left for the registry's alarm, if the registration committed.
-    }
+    // Nothing is reserved yet. A registration that threw after it committed is confirmed by the
+    // registry's alarm at delete_at.
     return formError("The drawing could not be created, so nothing was saved. Submit the form again.", 500);
+  }
+
+  let reserved: ReserveDrawingResult;
+  try {
+    reserved = await org.reserveDrawing({ id, name, createdAt: now, deleteAt }, caps);
+  } catch (e) {
+    // The reservation may still commit after this error, so the registry entry is only marked due:
+    // its alarm's confirmation then forgets an index entry that landed late.
+    await markDue(env, id, now);
+    throw e;
+  }
+  if (!reserved.ok) {
+    // The refused reservation wrote nothing, and no drawing was created, so there is nothing to
+    // purge: the registry entry is removed now, or marked due if that fails.
+    let confirmed = false;
+    try {
+      confirmed = (await registryStub(env).confirmDeleted(id)).ok;
+    } catch {
+      confirmed = false;
+    }
+    if (!confirmed) await markDue(env, id, now);
+    return formError(capMessage(reserved.error, caps), 400);
   }
 
   const stub = drawingStub(env, id)!;
@@ -327,16 +361,9 @@ async function createDrawing(ctx: OrganizerContext, fd: FormData): Promise<Respo
   // Ruling P: a create that threw is undone like a refused one. It is undrawn and has emailed no
   // one, so purging it is never worse than "not created". A refused create stored nothing, and the
   // purge writes nothing.
-  const undone = await rollBackCreate(env, id, now);
-  if (created !== null) {
-    return formError("The drawing could not be created, so nothing was saved. Check the details and submit the form again.", 400);
-  }
-  return formError(
-    undone
-      ? "The drawing could not be created, so nothing was saved. Submit the form again."
-      : "The drawing could not be created. If it shows in your drawings list, it will be deleted automatically within a day. Submit the form again.",
-    500,
-  );
+  const rollBack = await rollBackCreate(env, id, now);
+  if (created !== null) return formError(notCreatedMessage(rollBack, "Check the details and submit the form again."), 400);
+  return formError(notCreatedMessage(rollBack, "Submit the form again."), 500);
 }
 
 // ---------------------------------------------------------------------------------------------

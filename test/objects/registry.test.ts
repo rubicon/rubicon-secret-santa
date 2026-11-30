@@ -264,6 +264,23 @@ describe("alarm", () => {
     expect(await organizerStub(env, email).listDrawings()).toEqual([]);
   });
 
+  it("removes an entry that was registered but never reserved or created (review I1, residual 1)", async () => {
+    // A create that stopped after registration, or whose reservation was refused or threw.
+    const stub = freshRegistry();
+    const email = organizerEmail();
+    const id = newDrawingId();
+    const now = Date.now();
+    await stub.registerDrawing(entry(id, email, now + 90 * DAY_MS));
+    await stub.markDueNow(id, now);
+
+    expect(await runDurableObjectAlarm(stub)).toBe(true);
+
+    // The purge wrote nothing, the forget of the absent index entry did nothing, and the row is gone.
+    expect(await drawingIsEmpty(id)).toBe(true);
+    expect(await registryRows(stub)).toEqual([]);
+    expect(await organizerStub(env, email).listDrawings()).toEqual([]);
+  });
+
   it("confirmDeleted with no entry still forgets the index entry of the organizer it is given (review I1)", async () => {
     const stub = freshRegistry();
     const email = organizerEmail();
