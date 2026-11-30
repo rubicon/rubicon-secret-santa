@@ -6,7 +6,7 @@ import { hashToken, parseMatchFragment } from "../core/token";
 import { MAX_NAME_LENGTH, validateDraft } from "../core/validate";
 import { parseConfig } from "../env";
 import { RETENTION_MS, drawingStub, type CreateResult, type OrganizerView } from "../objects/drawing";
-import { organizerStub, type ReserveDrawingResult } from "../objects/organizer";
+import { organizerStub, type DrawingIndexEntry, type ReserveDrawingResult } from "../objects/organizer";
 import { registryStub } from "../objects/registry";
 import { htmlResponse } from "./html";
 import * as pages from "./pages";
@@ -478,14 +478,33 @@ async function resend(ctx: OrganizerContext, id: string, fd: FormData): Promise<
 async function deleteDrawing(ctx: OrganizerContext, id: string, fd: FormData): Promise<Response> {
   if (field(fd, "confirm") !== "yes") {
     const loaded = await loadDrawing(ctx.env, ctx.caller, id);
-    if (loaded === null) return notFound(ctx.env);
-    return htmlResponse(pages.deleteConfirmPage({ appName: ctx.appName, csrf: ctx.csrf, id, name: loaded.view.name }));
+    if (loaded !== null) {
+      return htmlResponse(pages.deleteConfirmPage({ appName: ctx.appName, csrf: ctx.csrf, id, name: loaded.view.name }));
+    }
+    const own = await ownIndexEntry(ctx, id);
+    if (own === null) return notFound(ctx.env);
+    return htmlResponse(pages.deleteConfirmPage({ appName: ctx.appName, csrf: ctx.csrf, id, name: own.name }));
   }
   const stub = drawingStub(ctx.env, id);
   if (stub === null) return notFound(ctx.env);
   // Delete now: the organizer for their own drawings, the admin for any (spec section 11).
   const result = await stub.deleteNow(ctx.caller);
-  return result === "deleted" ? redirect("/organizer") : notFound(ctx.env);
+  if (result === "deleted") return redirect("/organizer");
+  // No such drawing for this caller. An entry in the caller's own index with no drawing behind it
+  // (a create that stopped after registration, review I1 residual 2) is forgotten here, and its
+  // registry entry is marked due rather than removed, so the registry's alarm still purges anything
+  // a create in flight writes later. The index is keyed by the caller's verified email, so this
+  // never touches another organizer's entry.
+  if ((await ownIndexEntry(ctx, id)) === null) return notFound(ctx.env);
+  await organizerStub(ctx.env, ctx.caller.email).forgetDrawing(id);
+  await markDue(ctx.env, id, Date.now());
+  return redirect("/organizer");
+}
+
+/** The caller's own index entry for `id`, or null. */
+async function ownIndexEntry(ctx: OrganizerContext, id: string): Promise<DrawingIndexEntry | null> {
+  const drawings = await organizerStub(ctx.env, ctx.caller.email).listDrawings();
+  return drawings.find((d) => d.id === id) ?? null;
 }
 
 // ---------------------------------------------------------------------------------------------

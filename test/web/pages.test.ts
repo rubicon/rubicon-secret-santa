@@ -688,6 +688,49 @@ describe("the drawing page", () => {
     expect(await organizerStub(env, email).listDrawings()).toEqual([]);
   });
 
+  it("Delete now of an entry that was registered but never created removes it from the dashboard (review I1, residual 2)", async () => {
+    const email = await named(freshOrganizer());
+    const id = await registeredNeverCreated(email, "Never created");
+    try {
+      expect(await text(email, "/organizer")).toContain("Never created");
+
+      const ask = await call(email, `/organizer/drawings/${id}/delete`, { fields: {} });
+      expect(ask.status).toBe(200);
+      const confirmPage = await ask.text();
+      expect(confirmPage).toContain("Never created");
+      expect(confirmPage).toContain('name="confirm" value="yes"');
+
+      const before = Date.now();
+      const done = await call(email, `/organizer/drawings/${id}/delete`, { fields: { confirm: "yes" } });
+      expect(done.status).toBe(303);
+      expect(done.headers.get("Location")).toBe("/organizer");
+      expect(await text(email, "/organizer")).not.toContain("Never created");
+      expect(await organizerStub(env, email).listDrawings()).toEqual([]);
+      // The registry entry is due, so its alarm purges anything a late create wrote and confirms it.
+      const rows = await registryEntriesFor(email);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.delete_at).toBeLessThanOrEqual(Date.now());
+      expect(rows[0]!.delete_at).toBeGreaterThanOrEqual(before);
+    } finally {
+      await onRegistry(`DELETE FROM drawings WHERE organizer = '${email}'`);
+    }
+  });
+
+  it("another organizer cannot delete an entry that was registered but never created (review I1, residual 2)", async () => {
+    const owner = await named(freshOrganizer());
+    const id = await registeredNeverCreated(owner, "Never created");
+    const other = await named(freshOrganizer());
+    try {
+      const [before] = await registryEntriesFor(owner);
+      expect((await call(other, `/organizer/drawings/${id}/delete`, { fields: {} })).status).toBe(404);
+      expect((await call(other, `/organizer/drawings/${id}/delete`, { fields: { confirm: "yes" } })).status).toBe(404);
+      expect((await organizerStub(env, owner).listDrawings()).map((d) => d.id)).toEqual([id]);
+      expect(await registryEntriesFor(owner)).toEqual([before]);
+    } finally {
+      await onRegistry(`DELETE FROM drawings WHERE organizer = '${owner}'`);
+    }
+  });
+
   it("another organizer gets 404 for the page and every action", async () => {
     const owner = await named(freshOrganizer());
     const id = await created(owner);
