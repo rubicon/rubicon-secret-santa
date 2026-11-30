@@ -210,8 +210,11 @@ optional exchange date and budget, and their private link.
 
 ### The private link
 
-- A 256-bit random token, base64url-encoded, stored only as its SHA-256 hash, bound to one
-  participant in one drawing.
+- A 256-bit random token, base64url-encoded, bound to one participant in one drawing. The link is
+  stored as the token's SHA-256 hash. The raw token is also held in the send record of the email
+  that carries it, only while that email is `pending` or `sending` (retries included), and is
+  cleared in the same write that records the outcome (`sent`, `failed` or `unknown`). At rest
+  otherwise, only the SHA-256 hash is stored.
 - **The token travels in the URL fragment**, for example
   `https://santa.example.com/m#<drawing-id>.<token>`. The fragment is never sent to the server, so
   the token cannot appear in request logs or in a `Referer` header. Page script reads the fragment
