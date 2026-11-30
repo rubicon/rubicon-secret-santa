@@ -435,8 +435,10 @@ Error handling, by code
 A Durable Object runs other requests while one is awaiting a send or another object, so the
 Drawing object never relies on "one request at a time":
 
-- Every state change (draw, edit, redraw, start of a send batch) is a single synchronous storage
-  transaction that checks and advances a `version` number and an `operation` field. A second
+- Every state change (draw, edit, redraw) is a single synchronous storage transaction that checks
+  and advances a `version` number and an `operation` field. Starting a send batch is also one
+  such transaction, but it checks and sets `operation` without advancing `version`, because
+  advancing it would supersede the batch's own rows. A second
   draw or edit that arrives while an operation is in progress is refused, or returns the result of
   the earlier request when it carries the same idempotency key.
 - Each send record is claimed by moving it from `pending` to `sending` in a synchronous write
