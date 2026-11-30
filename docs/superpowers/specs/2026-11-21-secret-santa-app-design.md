@@ -568,6 +568,7 @@ Actions: open nothing; delete now.
 | Drawings created per organizer per day | 10 |
 | Organizer-triggered emails per organizer per day | 300 |
 | Participant self-resend | 20 per participant per day, and 2 × participant count per drawing per day |
+| Saved people per organizer | 200 |
 
 ## 13. Configuration and setup
 
