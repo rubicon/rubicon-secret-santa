@@ -94,11 +94,14 @@ describe("classifySendError", () => {
     expect(classifySendError(null)).toEqual({ state: "unknown" });
   });
 
-  it("fails with E_BAD_ARGUMENTS for a TypeError", () => {
-    expect(classifySendError(new TypeError("bad"))).toEqual({
-      state: "failed",
-      code: "E_BAD_ARGUMENTS",
-    });
+  it("is unknown for E_INTERNAL_SERVER_ERROR and E_DELIVERY_FAILED: acceptance is not ruled out", () => {
+    expect(classifySendError(coded("E_INTERNAL_SERVER_ERROR"))).toEqual({ state: "unknown" });
+    expect(classifySendError(coded("E_DELIVERY_FAILED"))).toEqual({ state: "unknown" });
+  });
+
+  it("is unknown for a TypeError thrown during the call (review M2)", () => {
+    // The mailer builds every argument before the try, so a TypeError here came from the call.
+    expect(classifySendError(new TypeError("bad"))).toEqual({ state: "unknown" });
   });
 });
 

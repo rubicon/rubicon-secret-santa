@@ -423,9 +423,10 @@ Error handling, by code
 | `E_RATE_LIMIT_EXCEEDED`, `E_EMAIL_SENDING_NOT_READY` | Retry with backoff, small fixed cap |
 | `E_DAILY_LIMIT_EXCEEDED` | Mark `failed`; tell the organizer to resend later |
 | `E_RECIPIENT_SUPPRESSED` | Mark `failed`; tell the organizer that address is suppressed |
+| `E_INTERNAL_SERVER_ERROR`, `E_DELIVERY_FAILED` | Mark `unknown`, not `failed`: acceptance can't be ruled out, so it is never resent automatically |
 | Any other code, or an unknown one | Mark `failed` with the code; retried only on request |
-| An exception with no code (transport or runtime failure) | Mark `unknown`, not `failed`: acceptance can't be ruled out, so it is never resent automatically |
-| A `TypeError` raised before the call is made (malformed arguments) | A bug: mark `failed` and surface it |
+| An exception with no code (transport or runtime failure, or a `TypeError` thrown during the call, whose arguments are all built before it) | Mark `unknown`, not `failed`: acceptance can't be ruled out, so it is never resent automatically |
+| An error while the message is built, before the call is made | A bug: mark `failed` with `E_BUILD_FAILED`; no call was made |
 
 `failed` is used only when the error establishes that the message was not accepted.
 
