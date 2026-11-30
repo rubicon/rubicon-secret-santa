@@ -210,8 +210,11 @@ optional exchange date and budget, and their private link.
 
 ### The private link
 
-- A 256-bit random token, base64url-encoded, stored only as its SHA-256 hash, bound to one
-  participant in one drawing.
+- A 256-bit random token, base64url-encoded, bound to one participant in one drawing. The link is
+  stored as the token's SHA-256 hash. The raw token is also held in the send record of the email
+  that carries it, only while that email is `pending` or `sending` (retries included), and is
+  cleared in the same write that records the outcome (`sent`, `failed` or `unknown`). At rest
+  otherwise, only the SHA-256 hash is stored.
 - **The token travels in the URL fragment**, for example
   `https://santa.example.com/m#<drawing-id>.<token>`. The fragment is never sent to the server, so
   the token cannot appear in request logs or in a `Referer` header. Page script reads the fragment
@@ -420,9 +423,10 @@ Error handling, by code
 | `E_RATE_LIMIT_EXCEEDED`, `E_EMAIL_SENDING_NOT_READY` | Retry with backoff, small fixed cap |
 | `E_DAILY_LIMIT_EXCEEDED` | Mark `failed`; tell the organizer to resend later |
 | `E_RECIPIENT_SUPPRESSED` | Mark `failed`; tell the organizer that address is suppressed |
+| `E_INTERNAL_SERVER_ERROR`, `E_DELIVERY_FAILED` | Mark `unknown`, not `failed`: acceptance can't be ruled out, so it is never resent automatically |
 | Any other code, or an unknown one | Mark `failed` with the code; retried only on request |
-| An exception with no code (transport or runtime failure) | Mark `unknown`, not `failed`: acceptance can't be ruled out, so it is never resent automatically |
-| A `TypeError` raised before the call is made (malformed arguments) | A bug: mark `failed` and surface it |
+| An exception with no code (transport or runtime failure, or a `TypeError` thrown during the call, whose arguments are all built before it) | Mark `unknown`, not `failed`: acceptance can't be ruled out, so it is never resent automatically |
+| An error while the message is built, before the call is made | A bug: mark `failed` with `E_BUILD_FAILED`; no call was made |
 
 `failed` is used only when the error establishes that the message was not accepted.
 
@@ -431,8 +435,10 @@ Error handling, by code
 A Durable Object runs other requests while one is awaiting a send or another object, so the
 Drawing object never relies on "one request at a time":
 
-- Every state change (draw, edit, redraw, start of a send batch) is a single synchronous storage
-  transaction that checks and advances a `version` number and an `operation` field. A second
+- Every state change (draw, edit, redraw) is a single synchronous storage transaction that checks
+  and advances a `version` number and an `operation` field. Starting a send batch is also one
+  such transaction, but it checks and sets `operation` without advancing `version`, because
+  advancing it would supersede the batch's own rows. A second
   draw or edit that arrives while an operation is in progress is refused, or returns the result of
   the earlier request when it carries the same idempotency key.
 - Each send record is claimed by moving it from `pending` to `sending` in a synchronous write
@@ -562,6 +568,7 @@ Actions: open nothing; delete now.
 | Drawings created per organizer per day | 10 |
 | Organizer-triggered emails per organizer per day | 300 |
 | Participant self-resend | 20 per participant per day, and 2 × participant count per drawing per day |
+| Saved people per organizer | 200 |
 
 ## 13. Configuration and setup
 
