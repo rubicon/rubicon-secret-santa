@@ -199,9 +199,11 @@ async function addPerson(ctx: OrganizerContext, fd: FormData): Promise<Response>
   if (name.length > MAX_NAME_LENGTH) {
     return people(ctx, values, new Map([["name", `The name can be at most ${MAX_NAME_LENGTH} characters.`]]));
   }
-  const result = await organizerStub(ctx.env, ctx.caller.email).addPerson(name, values.email);
+  const { maxSavedPeople } = await registryStub(ctx.env).getCaps();
+  const result = await organizerStub(ctx.env, ctx.caller.email).addPerson(name, values.email, maxSavedPeople);
   if (result.ok) return redirect("/organizer/people");
-  // With the name checked above, every remaining refusal is about the email address.
+  // With the name checked above, every remaining refusal is about the email address or the list
+  // cap; the page has no form-level message, so both show beside the email field.
   return people(ctx, values, new Map([["email", result.error]]));
 }
 

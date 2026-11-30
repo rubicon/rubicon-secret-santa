@@ -7,6 +7,7 @@ export interface Caps {
   maxOrganizerEmailsPerDay: number;
   maxSelfResendPerParticipantPerDay: number;
   selfResendPerDrawingFactor: number;
+  maxSavedPeople: number;
 }
 
 export const DEFAULT_CAPS: Caps = {
@@ -16,6 +17,7 @@ export const DEFAULT_CAPS: Caps = {
   maxOrganizerEmailsPerDay: 300,
   maxSelfResendPerParticipantPerDay: 20,
   selfResendPerDrawingFactor: 2,
+  maxSavedPeople: 200,
 };
 
 export const DAY_MS = 86_400_000;

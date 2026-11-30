@@ -84,16 +84,23 @@ export class Organizer extends DurableObject<Env> {
       .map((r) => ({ id: r.id, name: r.name, email: r.email }));
   }
 
-  async addPerson(name: string, email: string): Promise<AddPersonResult> {
+  /** Add a saved person, unless the list already holds `cap` people (fails closed, as reserveDrawing). */
+  async addPerson(name: string, email: string, cap: number): Promise<AddPersonResult> {
     const trimmedName = typeof name === "string" ? name.trim() : "";
     if (trimmedName.length === 0) return { ok: false, error: "Enter a name." };
     const normalized = typeof email === "string" ? normalizeEmail(email) : "";
     if (!isWellFormedEmail(normalized)) return { ok: false, error: "Enter a valid email address." };
+    if (!isValidCap(cap)) {
+      return { ok: false, error: "No one can be added: the settings of this app are incomplete. Tell the person who runs it." };
+    }
+    const full = `Your list already has ${cap} people, the most allowed. Remove someone before adding another.`;
 
     return this.ctx.storage.transactionSync((): AddPersonResult => {
       const sql = this.ctx.storage.sql;
       const existing = sql.exec("SELECT id FROM people WHERE email = ?", normalized).toArray();
       if (existing.length > 0) return { ok: false, error: "This person is already in your list." };
+      const count = sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM people").one().n;
+      if (count >= cap) return { ok: false, error: full };
       const { id } = sql
         .exec<{ id: number }>(
           "INSERT INTO people (name, email) VALUES (?, ?) RETURNING id",

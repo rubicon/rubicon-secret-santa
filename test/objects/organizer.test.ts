@@ -83,8 +83,8 @@ describe("saved people", () => {
   it("adds, lists in insertion order, and removes", async () => {
     const stub = freshStub();
     expect(await stub.listPeople()).toEqual([]);
-    const a = await stub.addPerson("  Ann  ", "Ann@Example.com");
-    const b = await stub.addPerson("Bob", "bob@example.com");
+    const a = await stub.addPerson("  Ann  ", "Ann@Example.com", DEFAULT_CAPS.maxSavedPeople);
+    const b = await stub.addPerson("Bob", "bob@example.com", DEFAULT_CAPS.maxSavedPeople);
     expect(a.ok && b.ok).toBe(true);
     if (!a.ok || !b.ok) return;
     expect(await stub.listPeople()).toEqual([
@@ -97,8 +97,8 @@ describe("saved people", () => {
 
   it("refuses a duplicate email that differs only in case or spacing", async () => {
     const stub = freshStub();
-    await stub.addPerson("Ann", "ann@example.com");
-    expect(await stub.addPerson("Ann Again", "  ANN@Example.COM ")).toEqual({
+    await stub.addPerson("Ann", "ann@example.com", DEFAULT_CAPS.maxSavedPeople);
+    expect(await stub.addPerson("Ann Again", "  ANN@Example.COM ", DEFAULT_CAPS.maxSavedPeople)).toEqual({
       ok: false,
       error: "This person is already in your list.",
     });
@@ -107,29 +107,54 @@ describe("saved people", () => {
 
   it("refuses a malformed email and an empty name", async () => {
     const stub = freshStub();
-    expect(await stub.addPerson("Ann", "not-an-email")).toEqual({
+    expect(await stub.addPerson("Ann", "not-an-email", DEFAULT_CAPS.maxSavedPeople)).toEqual({
       ok: false,
       error: "Enter a valid email address.",
     });
-    expect(await stub.addPerson("   ", "ann@example.com")).toEqual({
+    expect(await stub.addPerson("   ", "ann@example.com", DEFAULT_CAPS.maxSavedPeople)).toEqual({
       ok: false,
       error: "Enter a name.",
     });
     expect(await stub.listPeople()).toEqual([]);
   });
 
+  it("holds at most the saved-people cap: the 200th is added, the 201st refused", async () => {
+    const stub = freshStub();
+    expect(DEFAULT_CAPS.maxSavedPeople).toBe(200);
+    await runInDurableObject(stub, (_i, state) => {
+      for (let i = 1; i <= 199; i++) {
+        state.storage.sql.exec("INSERT INTO people (name, email) VALUES (?, ?)", `Person ${i}`, `p${i}@example.com`);
+      }
+    });
+    expect(await stub.addPerson("Two Hundred", "p200@example.com", DEFAULT_CAPS.maxSavedPeople)).toMatchObject({ ok: true });
+    expect(await stub.addPerson("One Too Many", "p201@example.com", DEFAULT_CAPS.maxSavedPeople)).toEqual({
+      ok: false,
+      error: "Your list already has 200 people, the most allowed. Remove someone before adding another.",
+    });
+    expect(await stub.listPeople()).toHaveLength(200);
+  });
+
+  it("refuses an add when the cap is not a non-negative integer (fails closed)", async () => {
+    const stub = freshStub();
+    expect(await stub.addPerson("Ann", "ann@example.com", Number.NaN)).toEqual({
+      ok: false,
+      error: "No one can be added: the settings of this app are incomplete. Tell the person who runs it.",
+    });
+    expect(await stub.listPeople()).toEqual([]);
+  });
+
   it("frees the email slot when a person is removed", async () => {
     const stub = freshStub();
-    const first = await stub.addPerson("Ann", "ann@example.com");
+    const first = await stub.addPerson("Ann", "ann@example.com", DEFAULT_CAPS.maxSavedPeople);
     if (!first.ok) throw new Error("setup failed");
     await stub.removePerson(first.id);
-    const again = await stub.addPerson("Ann", "ann@example.com");
+    const again = await stub.addPerson("Ann", "ann@example.com", DEFAULT_CAPS.maxSavedPeople);
     expect(again.ok).toBe(true);
   });
 
   it("ignores removing an id that does not exist", async () => {
     const stub = freshStub();
-    await stub.addPerson("Ann", "ann@example.com");
+    await stub.addPerson("Ann", "ann@example.com", DEFAULT_CAPS.maxSavedPeople);
     await stub.removePerson(9999);
     expect(await stub.listPeople()).toHaveLength(1);
   });

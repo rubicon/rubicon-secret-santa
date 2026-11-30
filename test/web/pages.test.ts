@@ -295,6 +295,21 @@ describe("saved people", () => {
     expect(await organizerStub(env, email).listPeople()).toEqual([]);
   });
 
+  it("refuses an add beyond the saved-people cap, beside the email field", async () => {
+    const email = await named(freshOrganizer());
+    await runInDurableObject(organizerStub(env, email), (_i, state) => {
+      for (let i = 1; i <= DEFAULT_CAPS.maxSavedPeople; i++) {
+        state.storage.sql.exec("INSERT INTO people (name, email) VALUES (?, ?)", `Person ${i}`, `p${i}@example.com`);
+      }
+    });
+    const res = await call(email, "/organizer/people", { fields: { name: "One Too Many", email: "extra@example.com" } });
+    expect(res.status).toBe(400);
+    expect(fieldError(await res.text(), "email")).toBe(
+      `Your list already has ${DEFAULT_CAPS.maxSavedPeople} people, the most allowed. Remove someone before adding another.`,
+    );
+    expect(await organizerStub(env, email).listPeople()).toHaveLength(DEFAULT_CAPS.maxSavedPeople);
+  });
+
   it("a saved person can be picked in the create form", async () => {
     const email = await named(freshOrganizer());
     await call(email, "/organizer/people", { fields: { name: "Marisol Fenwick", email: "marisol@example.com" } });

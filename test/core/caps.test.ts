@@ -11,6 +11,7 @@ describe("DEFAULT_CAPS", () => {
       maxOrganizerEmailsPerDay: 300,
       maxSelfResendPerParticipantPerDay: 20,
       selfResendPerDrawingFactor: 2,
+      maxSavedPeople: 200,
     });
   });
 });
